@@ -8,7 +8,17 @@ Los benchmarks de bases vectoriales usan datasets públicos, y las herramientas 
 - **Sin embeddings ni API keys.** Usa como consultas una muestra de vectores que ya están en la tabla.
 - **Genérica.** Cualquier tabla y columna de pgvector, con métrica coseno, L2 o producto interno.
 
-## Instalación y uso
+## Instalación rápida (sin clonar)
+
+Con [uv](https://docs.astral.sh/uv/) instalado:
+
+```bash
+uv tool install "pgvector-health[ui] @ git+https://github.com/sebasenscloud/pgvector-health"
+pgvector-health-ui                                   # interfaz web en http://localhost:8501
+pgvector-health all --dsn postgresql://... --table chunks   # o desde la terminal
+```
+
+## Instalación y uso (desde el repo)
 
 Con la interfaz web (recomendado para empezar):
 

@@ -30,6 +30,30 @@ st.caption(
     "transacciones READ ONLY y no se crea ni se borra nada."
 )
 
+with st.expander("¿Qué estoy midiendo? (leelo la primera vez)"):
+    st.markdown(
+        """
+Un índice **HNSW** es un grafo: cada vector es un nodo conectado con sus vecinos parecidos,
+y buscar es **saltar por ese grafo** hacia la zona de la consulta. Es mucho más rápido que
+comparar contra toda la tabla, pero es **aproximado**: puede perderse vecinos.
+
+Para medir cuánto se pierde, con cada vector de la muestra la herramienta:
+
+1. busca sus vecinos **exactos**, recorriendo toda la tabla (la verdad de fondo);
+2. busca sus vecinos **con el índice**;
+3. compara las dos listas → **recall@k** (1,0 = encontró todos).
+
+Como consulta usa **un vector que ya está en la tabla** («¿quiénes se parecen a este?»):
+por eso no necesita embeddings ni API keys.
+
+Además revisa si Postgres **usa** el índice en una búsqueda normal, si hay vectores que
+**ninguna búsqueda alcanza**, y qué **ef_search** (cuántos candidatos explora cada búsqueda)
+da el mejor equilibrio entre recall y velocidad.
+
+Cada campo de abajo tiene su explicación en **ⓘ** y un valor sugerido.
+        """
+    )
+
 # --- conexión y detección -------------------------------------------------------------
 
 with st.sidebar:

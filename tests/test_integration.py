@@ -1,0 +1,81 @@
+"""Integración contra un Postgres con pgvector (PGVH_TEST_DSN). Sin esa variable
+se saltean. Crea un esquema propio con una tabla de vectores aleatorios y lo
+borra al terminar."""
+
+import os
+import random
+
+import pytest
+
+from pgvector_health import checks
+from pgvector_health.db import connect
+from pgvector_health.discover import vector_columns
+from pgvector_health.target import Target
+
+DSN = os.environ.get("PGVH_TEST_DSN")
+pytestmark = pytest.mark.skipif(not DSN, reason="definí PGVH_TEST_DSN para correrlos")
+SCHEMA = "pgvh_test"
+TABLE = f"{SCHEMA}.items"
+
+
+@pytest.fixture(scope="module")
+def conn():
+    rng = random.Random(7)
+    with connect(DSN) as connection:
+        connection.autocommit = True
+        connection.execute("CREATE EXTENSION IF NOT EXISTS vector")
+        connection.execute(f"DROP SCHEMA IF EXISTS {SCHEMA} CASCADE")
+        connection.execute(f"CREATE SCHEMA {SCHEMA}")
+        connection.execute(f"CREATE TABLE {TABLE} (id bigint PRIMARY KEY, embedding vector(8))")
+        with connection.cursor() as cur:
+            cur.executemany(
+                f"INSERT INTO {TABLE} VALUES (%s, %s::vector)",
+                [(i, str([rng.gauss(0, 1) for _ in range(8)])) for i in range(1, 501)],
+            )
+        connection.execute(
+            f"CREATE INDEX items_hnsw ON {TABLE} USING hnsw (embedding vector_cosine_ops)"
+        )
+        connection.execute(f"ANALYZE {TABLE}")
+        connection.autocommit = False
+        yield connection
+        connection.rollback()
+        connection.autocommit = True
+        connection.execute(f"DROP SCHEMA {SCHEMA} CASCADE")
+
+
+TARGET = Target(TABLE)
+
+
+def test_discover_finds_the_column_and_its_metric(conn):
+    found = [c for c in vector_columns(conn) if c.table == TABLE]
+
+    assert found and found[0].dimensions == 8
+    assert (found[0].index_metric, found[0].primary_key) == ("cosine", "id")
+
+
+def test_inventory_lists_the_vector_index(conn):
+    inv = checks.inventory(conn, TARGET)
+
+    assert inv.rows == 500
+    assert any(i.method == "hnsw" and i.opclasses == ["vector_cosine_ops"] for i in inv.indexes)
+
+
+def test_healthy_index_is_reachable_and_has_high_recall(conn):
+    ids = checks.sample_ids(conn, TARGET, 50)
+
+    reach = checks.reachability(conn, TARGET, ids)
+    (result,) = checks.sweep(conn, TARGET, ids, k=5, efs=[100])
+
+    assert reach.reachable_ratio > 0.95
+    assert result.recall > 0.9
+
+
+def test_a_mismatched_metric_cannot_use_the_index(conn):
+    ids = checks.sample_ids(conn, TARGET, 5)
+
+    with pytest.raises(checks.IndexNotUsedError):
+        checks.reachability(conn, Target(TABLE, metric="l2"), ids)
+
+
+def test_sample_is_reproducible(conn):
+    assert checks.sample_ids(conn, TARGET, 10, 0.3) == checks.sample_ids(conn, TARGET, 10, 0.3)

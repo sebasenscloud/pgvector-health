@@ -8,6 +8,9 @@ Chequeos:
   sweep         recall y latencia para varios ef_search, con recomendación
   topk          el top-K óptimo por F1 (precisión vs recall), con el perfil de
                 distancias para elegir el umbral de relevancia
+  retriever     simula el retriever de la sesión 9 (umbral en el WHERE, K en el LIMIT)
+                para una grilla de K × umbral: chunks devueltos, low_confidence,
+                latencia y, con --relevant-same, precisión, F1 y diversidad
   all           todo lo anterior (topk solo si se definió --threshold o --relevant-same)
 
 El DSN sale de --dsn o de las variables PGVH_DSN / DATABASE_URL. Acepta URLs de
@@ -148,13 +151,97 @@ def render_topk(report: checks.TopKReport) -> str:
     )
 
 
+def _matrix(grid: checks.RetrieverGrid, value, best=None) -> str:
+    """Filas = umbral, columnas = K: se lee cómo cambia cada métrica al mover cada palanca."""
+    ks = sorted({c.k for c in grid.cells})
+    thresholds = sorted({c.threshold for c in grid.cells})
+    by_key = {(c.threshold, c.k): c for c in grid.cells}
+    rows = []
+    for threshold in thresholds:
+        row = [f"< {threshold:g}"]
+        for k in ks:
+            cell = by_key[(threshold, k)]
+            row.append(value(cell) + (" ★" if best is cell else ""))
+        rows.append(row)
+    return format_table(["umbral \\ K", *[f"K={k}" for k in ks]], rows)
+
+
+def render_retriever(grid: checks.RetrieverGrid) -> str:
+    best = grid.best
+    lines = [
+        "Simula el retriever del curso: los K más cercanos que además están por debajo del",
+        "umbral. K es un techo; el umbral decide cuántos entran.",
+        f"Muestra: {grid.queries} consultas · ef_search {grid.ef_search} · "
+        + ", ".join(f"{k}={v}" for k, v in grid.settings.items())
+        + ". Filas = umbral, columnas = K.",
+        "",
+        "① Chunks devueltos (media). Si es igual a K en toda la fila, ese umbral no filtra",
+        "  nada; si baja, el umbral está descartando chunks poco parecidos.",
+        _matrix(grid, lambda c: f"{c.returned:.1f}"),
+        "",
+        "② Consultas en low_confidence (cero resultados): el endpoint devolvería una lista",
+        "  vacía con low_confidence=true y no se llamaría al generador.",
+        _matrix(grid, lambda c: f"{c.low_confidence:.0%}"),
+    ]
+    if grid.relevance_column:
+        col = grid.relevance_column
+        lines += [
+            "",
+            f"③ Precisión: de lo devuelto, qué fracción comparte {col} con la consulta (el",
+            "  «% del sector correcto» del curso). El curso la prioriza: mejor un «no sé»",
+            "  honesto que una estimación apoyada en chunks que no corresponden.",
+            _matrix(grid, lambda c: f"{c.precision:.2f}"),
+            "",
+            f"④ F1 = 2·P·R/(P+R), con recall = de todos los que comparten {col}, cuántos se",
+            "  devolvieron. Una consulta sin resultados suma F1 = 0. ★ = el mayor.",
+            _matrix(grid, lambda c: f"{c.f1:.2f}", best),
+            "",
+            f"⑤ Diversidad: valores distintos de {col} entre lo devuelto (media). Si con K=10",
+            "  da ~1, los diez resultados salen del mismo documento («resultados clónicos»).",
+            _matrix(grid, lambda c: f"{c.distinct:.1f}"),
+        ]
+    lines += [
+        "",
+        "⑥ Latencia mediana (ms), primero los K y después el umbral (subconsulta).",
+        _matrix(grid, lambda c: f"{c.latency_ms:.1f}"),
+        "",
+        "⑦ ¿Dónde va el umbral en el SQL? Forma WHERE (la del curso) contra subconsulta, con "
+        f"K={grid.where_latency[0].k if grid.where_latency else '?'}:",
+        format_table(
+            ["umbral", "WHERE mediana ms", "WHERE máx ms", "subconsulta ms", ""],
+            [
+                [
+                    f"< {w.threshold:g}",
+                    f"{w.where_ms:.1f}",
+                    f"{w.where_max_ms:.1f}",
+                    f"{w.subquery_ms:.1f}",
+                    "⚠ lenta" if w.slow else "",
+                ]
+                for w in grid.where_latency
+            ],
+        ),
+        "  Con el umbral en el WHERE, si pasan menos de K, el índice sigue buscando (iterative",
+        "  scan) hasta hnsw.max_scan_tuples: las consultas sin resultados son las más lentas.",
+    ]
+    return "\n".join(lines)
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pgvector-health", description="Salud de índices vectoriales de pgvector."
     )
     parser.add_argument(
         "check",
-        choices=["inventory", "planner", "reachability", "recall", "sweep", "topk", "all"],
+        choices=[
+            "inventory",
+            "planner",
+            "reachability",
+            "recall",
+            "sweep",
+            "topk",
+            "retriever",
+            "all",
+        ],
     )
     parser.add_argument(
         "--dsn", default=os.environ.get("PGVH_DSN") or os.environ.get("DATABASE_URL")
@@ -181,6 +268,16 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="topk (alternativa): relevante = comparte el valor de esta columna (ej. document_id)",
     )
+    parser.add_argument(
+        "--retriever-ks",
+        default=",".join(map(str, checks.RETRIEVER_KS)),
+        help="retriever: valores de K (el techo del LIMIT)",
+    )
+    parser.add_argument(
+        "--thresholds",
+        default=",".join(map(str, checks.RETRIEVER_THRESHOLDS)),
+        help="retriever: umbrales de distancia coseno a probar (los del curso: 0.5-0.8)",
+    )
     parser.add_argument("--json", action="store_true", help="salida JSON")
     return parser
 
@@ -194,7 +291,7 @@ def run(args: argparse.Namespace) -> dict:
             relevance = checks.Relevance("same", column=args.relevant_same)
         elif args.threshold is not None:
             relevance = checks.Relevance("distance", threshold=args.threshold)
-        wanted = {"inventory", "planner", "reachability", "recall", "sweep", "topk"}
+        wanted = {"inventory", "planner", "reachability", "recall", "sweep", "topk", "retriever"}
         selected = wanted if args.check == "all" else {args.check}
         if args.check == "all" and relevance is None:
             selected = (selected - {"topk"}) | {"profile"}
@@ -207,6 +304,17 @@ def run(args: argparse.Namespace) -> dict:
         )
         if not ids and selected - {"inventory"}:
             raise SystemExit("La muestra quedó vacía: ¿la tabla o el --where devuelven filas?")
+        if "retriever" in selected and target.metric != "ip":
+            report["retriever"] = checks.retriever_grid(
+                conn,
+                target,
+                ids,
+                [int(v) for v in args.retriever_ks.split(",")],
+                [float(v) for v in args.thresholds.split(",")],
+                args.relevant_same,
+                args.ef,
+                reference_k=args.k,
+            )
         if "planner" in selected:
             report["planner"] = checks.planner(conn, target, ids[0], args.k)
         try:
@@ -256,6 +364,7 @@ def render(report: dict) -> str:
         "sweep": render_sweep,
         "profile": render_profile,
         "topk": render_topk,
+        "retriever": render_retriever,
         "error": lambda message: f"⚠ {message}",
         "notice": lambda message: f"• {message}",
     }
@@ -267,6 +376,7 @@ def render(report: dict) -> str:
         "sweep": "Barrido de ef_search",
         "profile": "Perfil de distancias",
         "topk": "Top-K óptimo (F1)",
+        "retriever": "Modo retriever: K × umbral (sesión 9)",
         "error": "No se pudo medir el índice",
         "notice": "Falta el umbral de relevancia",
     }
@@ -286,6 +396,9 @@ def to_json(report: dict) -> str:
         data["sweep_recommended_ef_search"] = checks.recommend(report["sweep"])
     if "topk" in report and report["topk"].best:
         data["topk_optimal_k"] = report["topk"].best.k
+    if "retriever" in report and report["retriever"].best:
+        best = report["retriever"].best
+        data["retriever_best"] = {"k": best.k, "threshold": best.threshold}
     return json.dumps(data, indent=2, default=str)
 
 

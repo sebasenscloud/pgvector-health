@@ -387,7 +387,8 @@ MAX_RELEVANT = 10_000
 class Relevance:
     """Qué cuenta como resultado relevante para una consulta (sin etiquetas a mano).
 
-    - mode="distance": todo vector a distancia <= threshold (búsqueda exacta).
+    - mode="distance": todo vector a distancia < threshold (búsqueda exacta; estricto,
+      como el `WHERE embedding <=> :q < :distance_threshold` del curso).
     - mode="same": todo vector que comparte el valor de `column` con la consulta
       (por ejemplo, el mismo document_id: los otros chunks del mismo documento).
     """
@@ -406,7 +407,7 @@ class Relevance:
 
     def describe(self) -> str:
         if self.mode == "distance":
-            return f"distancia <= {self.threshold}"
+            return f"distancia < {self.threshold}"
         return f"mismo valor de {self.column}"
 
 
@@ -459,7 +460,7 @@ def _relevant_ids(conn: psycopg.Connection, target: Target, qid, relevance: Rele
     col, op = sql.Identifier(target.column), sql.SQL(target.operator)
     query = sql.SQL(
         "SELECT {pk} FROM {t} WHERE {pk} <> %(qid)s AND "
-        "{col} {op} (SELECT {col} FROM {t} WHERE {pk} = %(qid)s) <= %(threshold)s LIMIT {cap}"
+        "{col} {op} (SELECT {col} FROM {t} WHERE {pk} = %(qid)s) < %(threshold)s LIMIT {cap}"
     ).format(pk=pk, t=t, col=col, op=op, cap=sql.Literal(MAX_RELEVANT))
     rows = conn.execute(query, {"qid": qid, "threshold": relevance.threshold}).fetchall()
     return {row[0] for row in rows}
@@ -639,3 +640,251 @@ def distance_profile(
         histogram=hist,
         suggested_threshold=find_valley(hist),
     )
+
+
+# --- modo retriever: grilla top-K × umbral (sesión 9) ------------------------------------
+#
+# El retriever del curso no devuelve "los K más parecidos" a secas: devuelve los K más
+# parecidos QUE ADEMÁS están por debajo del umbral. K es un techo; el umbral decide cuántos
+# entran de verdad (a veces K, a veces 3, a veces 0 → low_confidence).
+#
+# Hay dos formas de escribir esa consulta, con el mismo resultado conceptual:
+#
+#   WHERE (la del curso):
+#     SELECT id, embedding <=> :q AS distance FROM chunks
+#     WHERE embedding <=> :q < :umbral ORDER BY embedding <=> :q LIMIT :K;
+#
+#   Subconsulta (primero los K, después el umbral):
+#     SELECT * FROM (SELECT id, embedding <=> :q AS distance FROM chunks
+#                    ORDER BY embedding <=> :q LIMIT :K) top
+#     WHERE distance < :umbral;
+#
+# La diferencia está en la latencia. Desde pgvector 0.8 existen los "iterative scans" (en
+# 1.0 vienen activados: hnsw.iterative_scan = strict_order): si el WHERE descarta
+# candidatos y todavía no hay K, el índice SIGUE recorriendo el grafo hasta juntar K o
+# visitar hnsw.max_scan_tuples (20.000 por defecto). Justo en las consultas con pocos o
+# ningún resultado (low_confidence), la forma WHERE puede tardar cientos de veces más.
+# La subconsulta nunca recorre más que los K del LIMIT.
+
+RETRIEVER_KS = (3, 5, 10, 20, 30)  # el rango que explora la sesión en vivo
+RETRIEVER_THRESHOLDS = (0.5, 0.6, 0.7, 0.8)
+RETRIEVER_REFERENCE_K = 10  # el K "moderado y estable" que propone el curso
+LATENCY_SAMPLE = 10  # consultas por medición de latencia (la forma WHERE puede ser lenta)
+SLOW_FACTOR = 5  # la forma WHERE es "lenta" si tarda más de esto × la subconsulta
+
+
+@dataclass
+class RetrieverCell:
+    """El resultado de una combinación (K, umbral), promediado sobre la muestra.
+
+    - returned: chunks que devuelve de verdad (media). Si es menor que K, el umbral
+      está recortando; si es igual a K siempre, el umbral no filtra nada.
+    - low_confidence: fracción de consultas con CERO resultados: el endpoint respondería
+      low_confidence=true y no se llamaría al generador.
+    - latency_ms: mediana de la consulta en forma de subconsulta.
+    - Solo con una columna de relevancia (--relevant-same):
+      precision: de lo devuelto, qué fracción comparte la columna con la consulta (el
+        "% del sector correcto" del curso), sobre las consultas con algún resultado;
+      recall: de todos los que comparten la columna, qué fracción se devolvió;
+      f1: 2·P·R/(P+R) por consulta (una consulta sin resultados suma F1 = 0);
+      distinct: valores distintos de la columna entre lo devuelto (media). Si es 1 con
+        K=10, los 10 resultados son del mismo documento: "resultados clónicos".
+    """
+
+    k: int
+    threshold: float
+    returned: float
+    low_confidence: float
+    latency_ms: float
+    precision: float | None = None
+    recall: float | None = None
+    f1: float | None = None
+    distinct: float | None = None
+
+
+@dataclass
+class WhereLatency:
+    """Latencia de la forma WHERE (la del curso) contra la subconsulta, para un umbral."""
+
+    threshold: float
+    k: int
+    where_ms: float  # mediana
+    where_max_ms: float
+    subquery_ms: float  # mediana
+
+    @property
+    def slow(self) -> bool:
+        return self.where_ms > SLOW_FACTOR * max(self.subquery_ms, 0.1)
+
+
+@dataclass
+class RetrieverGrid:
+    relevance_column: str | None
+    ef_search: int
+    queries: int
+    cells: list[RetrieverCell]
+    where_latency: list[WhereLatency]
+    settings: dict[str, str]  # hnsw.iterative_scan, hnsw.max_scan_tuples
+
+    @property
+    def best(self) -> RetrieverCell | None:
+        """Mayor F1 (solo con columna de relevancia); ante empate, menor K y umbral más
+        estricto: menos tokens en el prompt y menos ruido, con la misma calidad."""
+        scored = [c for c in self.cells if c.f1 is not None]
+        if not scored:
+            return None
+        return max(scored, key=lambda c: (round(c.f1, 6), -c.k, -c.threshold))
+
+
+def _query_vector(target: Target) -> sql.Composed:
+    t, col, pk = target.table_sql(), sql.Identifier(target.column), sql.Identifier(target.id_column)
+    return sql.SQL("(SELECT {col} FROM {t} WHERE {pk} = %(qid)s)").format(col=col, t=t, pk=pk)
+
+
+def retriever_where_query(target: Target, k: int) -> sql.Composed:
+    """La forma del curso: umbral en el WHERE, K en el LIMIT (pide K+1: ver abajo)."""
+    t, col = target.table_sql(), sql.Identifier(target.column)
+    pk, op, q = sql.Identifier(target.id_column), sql.SQL(target.operator), _query_vector(target)
+    return sql.SQL(
+        "SELECT {pk}, {col} {op} {q} AS distance FROM {t} "
+        "WHERE {col} {op} {q} < %(threshold)s ORDER BY {col} {op} {q} LIMIT {k}"
+    ).format(pk=pk, col=col, op=op, q=q, t=t, k=sql.Literal(k + 1))
+
+
+def retriever_subquery(target: Target, k: int, group: str | None = None) -> sql.Composed:
+    """Primero los K por el índice, después el umbral.
+
+    Pide K+1 porque la consulta es un vector de la tabla (distancia 0 a sí mismo): quien
+    llama descarta el propio y quedan K.
+    """
+    t, col = target.table_sql(), sql.Identifier(target.column)
+    pk, op, q = sql.Identifier(target.id_column), sql.SQL(target.operator), _query_vector(target)
+    extra = sql.SQL(", {}").format(sql.Identifier(group)) if group else sql.SQL("")
+    return sql.SQL(
+        "SELECT * FROM (SELECT {pk}, {col} {op} {q} AS distance{extra} FROM {t} "
+        "ORDER BY {col} {op} {q} LIMIT {k}) top WHERE distance < %(threshold)s"
+    ).format(pk=pk, col=col, op=op, q=q, extra=extra, t=t, k=sql.Literal(k + 1))
+
+
+def _hnsw_settings(conn: psycopg.Connection) -> dict[str, str]:
+    # Los parámetros de pgvector aparecen recién cuando la extensión se cargó en la sesión.
+    conn.execute("SELECT '[1]'::vector")
+    rows = conn.execute(
+        "SELECT name, setting FROM pg_settings "
+        "WHERE name IN ('hnsw.iterative_scan', 'hnsw.max_scan_tuples')"
+    ).fetchall()
+    return dict(rows)
+
+
+def retriever_grid(
+    conn: psycopg.Connection,
+    target: Target,
+    ids: list,
+    ks: list[int],
+    thresholds: list[float],
+    relevant_same: str | None = None,
+    ef_search: int = 40,
+    reference_k: int = RETRIEVER_REFERENCE_K,
+    latency_sample: int = LATENCY_SAMPLE,
+) -> RetrieverGrid:
+    """Simula el retriever (K × umbral) sobre la muestra, sin forzar el planificador.
+
+    1. Una búsqueda por consulta con el índice (los max(K) más cercanos, con su distancia
+       y, si hay, la columna de relevancia). Cada celda (K, umbral) toma los primeros K
+       y se queda con los de distancia < umbral: es exactamente lo que devuelve la
+       subconsulta, sin repetir la búsqueda veinte veces.
+    2. Latencia de la subconsulta en cada celda, sobre `latency_sample` consultas.
+    3. Latencia de la forma WHERE del curso, una vez por umbral (con K = reference_k),
+       para ver si los iterative scans la vuelven lenta.
+
+    ef_search es el de tu aplicación: si K es mayor que ef_search, HNSW devuelve menos
+    de K (también es parte de lo que se mide).
+    """
+    if target.metric == "ip":
+        raise ValueError("el modo retriever usa umbral de distancia: no aplica a la métrica ip")
+    ks, thresholds = sorted(set(ks)), sorted(set(thresholds))
+    max_k = ks[-1]
+
+    group_of: dict = {}
+    relevant: dict = {}
+    if relevant_same:
+        t, pk = target.table_sql(), sql.Identifier(target.id_column)
+        get_group = sql.SQL("SELECT {g} FROM {t} WHERE {pk} = %(qid)s").format(
+            g=sql.Identifier(relevant_same), t=t, pk=pk
+        )
+        same = Relevance("same", column=relevant_same)
+        with read_only(conn, **EXACT):
+            for qid in ids:
+                group_of[qid] = conn.execute(get_group, {"qid": qid}).fetchone()[0]
+                relevant[qid] = _relevant_ids(conn, target, qid, same)
+
+    with read_only(conn, **{"hnsw.ef_search": ef_search}):
+        settings = _hnsw_settings(conn)
+        # 1. Los max(K) vecinos de cada consulta (umbral 2 = sin umbral para el coseno).
+        neighbors: dict = {}
+        widest = retriever_subquery(target, max_k, relevant_same)
+        for qid in ids:
+            rows = conn.execute(widest, {"qid": qid, "threshold": 2.0 + 1e-9}).fetchall()
+            neighbors[qid] = [row for row in rows if row[0] != qid][:max_k]
+
+        timed_ids = ids[:latency_sample]
+        cells = []
+        for threshold in thresholds:
+            for k in ks:
+                kept = {
+                    qid: [row for row in neighbors[qid][:k] if row[1] < threshold] for qid in ids
+                }
+                returned = [len(rows) for rows in kept.values()]
+                query = retriever_subquery(target, k)
+                latencies = [
+                    _timed(conn, query, {"qid": qid, "threshold": threshold})[1]
+                    for qid in timed_ids
+                ]
+                cell = RetrieverCell(
+                    k=k,
+                    threshold=threshold,
+                    returned=statistics.fmean(returned),
+                    low_confidence=sum(1 for n in returned if n == 0) / len(returned),
+                    latency_ms=statistics.median(latencies),
+                )
+                if relevant_same:
+                    precisions, f1s, recalls, distinct = [], [], [], []
+                    for qid, rows in kept.items():
+                        hits = sum(1 for row in rows if row[2] == group_of[qid])
+                        precision = hits / len(rows) if rows else 0.0
+                        if rows:
+                            precisions.append(precision)
+                            distinct.append(len({row[2] for row in rows}))
+                        if relevant[qid]:
+                            recall = hits / len(relevant[qid])
+                            recalls.append(recall)
+                            f1s.append(f1_score(precision, recall))
+                    cell.precision = statistics.fmean(precisions) if precisions else 0.0
+                    cell.recall = statistics.fmean(recalls) if recalls else 0.0
+                    cell.f1 = statistics.fmean(f1s) if f1s else 0.0
+                    cell.distinct = statistics.fmean(distinct) if distinct else 0.0
+                cells.append(cell)
+
+        # 3. La forma WHERE del curso, con el K de referencia.
+        where_latency = []
+        subquery = retriever_subquery(target, reference_k)
+        where = retriever_where_query(target, reference_k)
+        for threshold in thresholds:
+            params = [{"qid": qid, "threshold": threshold} for qid in timed_ids]
+            where_ms = [_timed(conn, where, p)[1] for p in params]
+            sub_ms = [_timed(conn, subquery, p)[1] for p in params]
+            where_latency.append(
+                WhereLatency(
+                    threshold=threshold,
+                    k=reference_k,
+                    where_ms=statistics.median(where_ms),
+                    where_max_ms=max(where_ms),
+                    subquery_ms=statistics.median(sub_ms),
+                )
+            )
+    return RetrieverGrid(relevant_same, ef_search, len(ids), cells, where_latency, settings)
+
+
+def retriever_filters_nothing(grid: RetrieverGrid) -> bool:
+    """¿Todos los umbrales dejan pasar todo? (devueltos == K y nunca low_confidence)."""
+    return all(c.returned >= c.k - 1e-9 and c.low_confidence == 0 for c in grid.cells)

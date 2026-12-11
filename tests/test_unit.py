@@ -125,7 +125,7 @@ def test_relevance_needs_its_parameter():
         checks.Relevance("distance")
     with pytest.raises(ValueError):
         checks.Relevance("same")
-    assert checks.Relevance("distance", threshold=0.6).describe() == "distancia <= 0.6"
+    assert checks.Relevance("distance", threshold=0.6).describe() == "distancia < 0.6"
 
 
 def test_valley_between_two_groups():
@@ -155,3 +155,39 @@ def test_topk_options_parse():
         ["topk", "--table", "chunks", "--threshold", "0.6", "--ks", "1,5,10"]
     )
     assert (args.threshold, args.ks, args.relevant_same) == (0.6, "1,5,10", None)
+
+
+def cell(k, threshold, returned, low_confidence=0.0, f1=None):
+    return checks.RetrieverCell(k, threshold, returned, low_confidence, 1.0, f1=f1, precision=f1)
+
+
+def grid(cells, where=()):
+    settings = {"hnsw.iterative_scan": "strict_order", "hnsw.max_scan_tuples": "20000"}
+    return checks.RetrieverGrid("document_id", 40, 60, cells, list(where), settings)
+
+
+def test_retriever_best_prefers_smaller_k_and_stricter_threshold_on_ties():
+    best = grid([cell(10, 0.6, 5, f1=0.5), cell(5, 0.6, 4, f1=0.5), cell(5, 0.5, 3, f1=0.5)]).best
+    assert (best.k, best.threshold) == (5, 0.5)
+
+
+def test_retriever_detects_thresholds_that_filter_nothing():
+    assert checks.retriever_filters_nothing(grid([cell(3, 0.5, 3.0), cell(10, 0.5, 10.0)]))
+    assert not checks.retriever_filters_nothing(grid([cell(10, 0.3, 4.2, 0.1)]))
+
+
+def test_slow_where_form_raises_an_alert():
+    slow = checks.WhereLatency(
+        threshold=0.2, k=10, where_ms=600.0, where_max_ms=1000.0, subquery_ms=2.0
+    )
+    fast = checks.WhereLatency(threshold=0.5, k=10, where_ms=1.6, where_max_ms=2.6, subquery_ms=1.3)
+    assert slow.slow and not fast.slow
+
+    items = advice.from_report({"retriever": grid([cell(10, 0.2, 1.0, 0.6)], [slow, fast])})
+    assert items[0].level == "alerta" and "WHERE" in items[0].title
+    assert "strict_order" in items[0].detail
+
+
+def test_retriever_options_default_to_the_course_ranges():
+    args = build_parser().parse_args(["retriever", "--table", "chunks"])
+    assert (args.retriever_ks, args.thresholds) == ("3,5,10,20,30", "0.5,0.6,0.7,0.8")

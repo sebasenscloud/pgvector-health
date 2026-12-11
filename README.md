@@ -9,6 +9,7 @@
 - **¿Cuánto recall real tiene tu índice?** Comparado contra la búsqueda exacta.
 - **¿Qué `ef_search` conviene?** Barrido de recall contra latencia, con un valor recomendado.
 - **¿Cuántos resultados conviene pedir (top-K)?** El K que mejor equilibra precisión y recall (F1), con un umbral de distancia coseno sugerido a partir de tus datos.
+- **¿Cómo se comporta tu retriever con top-K + umbral?** Una grilla de K × umbral, como la sesión 9 del curso: chunks devueltos, consultas sin resultados (`low_confidence`), precisión, diversidad y latencia, incluida la trampa de poner el umbral en el `WHERE`.
 
 Todo con **recomendaciones concretas** de qué hacer.
 
@@ -102,7 +103,7 @@ Tiene que ser **la misma que usa tu índice**: un índice de coseno no sirve con
 
 **Valores para el barrido** (`--efs`, default `10,20,40,80,120,200`). La lista de `ef_search` que se prueban uno por uno, midiendo recall y latencia en cada uno. Lo típico: el recall sube rápido y después **se aplana** (ya encontró casi todo), mientras la latencia **sigue subiendo**. La ★ marca el valor más chico pasado ese «codo»: el mejor equilibrio. *Sugerencia:* el rango por defecto; si el recall no se aplana, agregá valores más altos (400, 800, 1000, el máximo de pgvector).
 
-**Chequeos** (en la terminal, el primer argumento). Qué análisis correr: `inventory`, `planner`, `reachability`, `recall`, `sweep`, `topk` o `all`. Están explicados en la sección 6.
+**Chequeos** (en la terminal, el primer argumento). Qué análisis correr: `inventory`, `planner`, `reachability`, `recall`, `sweep`, `topk`, `retriever` o `all`. Están explicados en la sección 6.
 
 ### Cuántos resultados pedir: top-K óptimo (F1)
 
@@ -110,7 +111,7 @@ Toda búsqueda semántica tiene un **K**: cuántos resultados devuelve (el `LIMI
 
 Para medirlo hace falta saber **qué resultados son relevantes**. Sin etiquetas a mano, se define así:
 
-**Umbral de distancia coseno** (`--threshold`; en la interfaz, «Umbral de distancia coseno»). Un resultado es relevante si su distancia coseno a la consulta es **menor o igual** al umbral. La distancia coseno (operador `<=>`) va de **0** (idénticos) a **1** (sin relación) y **2** (opuestos); es `1 - similitud`. El umbral es el filtro que decide qué chunk merece entrar en el contexto del modelo.
+**Umbral de distancia coseno** (`--threshold`; en la interfaz, «Umbral de distancia coseno»). Un resultado es relevante si su distancia coseno a la consulta es **menor** que el umbral (estricto, como el `WHERE embedding <=> :q < :distance_threshold` del curso). La distancia coseno (operador `<=>`) va de **0** (idénticos) a **1** (sin relación) y **2** (opuestos); es `1 - similitud`. El umbral es el filtro que decide qué chunk merece entrar en el contexto del modelo.
 
 *Cómo elegirlo* (el método de la sesión 9 del curso): buscar con K=50 **sin umbral** y mirar la distribución de las distancias. Suelen verse **dos grupos**: los relevantes, con distancias bajas, y el ruido, con distancias altas. El umbral va **en el valle entre los dos**. La herramienta hace exactamente eso: el **perfil de distancias** muestra el histograma de los 50 vecinos más cercanos de cada consulta de la muestra y marca el valle como **umbral sugerido** (en la interfaz, el botón «Calcular umbral sugerido» lo carga en el campo). *Sugerencia:* el valle detectado; si no se ve un valle claro, con embeddings de OpenAI (`text-embedding-3-small`) y consultas reales suele caer entre **0,5 y 0,7** (la interfaz arranca en 0,6).
 
@@ -127,6 +128,60 @@ Para medirlo hace falta saber **qué resultados son relevantes**. Sin etiquetas 
 La ★ marca el K con mayor F1 (ante empate, el más chico). Además, la columna **F1 exacto** repite el cálculo con la búsqueda exacta: es el techo. Si el F1 del índice queda muy por debajo, el índice está perdiendo resultados relevantes (mirá la alcanzabilidad) y no es un problema de K. *Sugerencia:* incluí el K que usa hoy tu aplicación, para compararlo con el óptimo. `ef_search` se sube como mínimo al K más grande, porque HNSW no devuelve más resultados que candidatos explora.
 
 Dos cosas a tener en cuenta: el K óptimo **depende del umbral** (con un umbral más alto hay más relevantes y el K óptimo sube), y las consultas que no tienen ningún relevante quedan fuera del promedio (la herramienta avisa cuántas son).
+
+### Modo retriever: K × umbral (sesión 9)
+
+El retriever de la sesión 9 no devuelve «los K más parecidos» a secas: devuelve **los K más parecidos que además están por debajo del umbral**. K es un **techo** y el umbral decide cuántos entran de verdad: a veces K, a veces 3, a veces 0. Cero resultados no es un error: el endpoint responde `low_confidence: true` y no se llama al generador (mejor un «no sé» honesto que una estimación inventada).
+
+Este chequeo prueba **cada combinación de K y umbral** sobre la muestra, sin forzar el planificador (como lo vive tu aplicación), y muestra cada métrica como una **tabla con filas = umbral y columnas = K**. En la interfaz, además, un gráfico por métrica: el eje horizontal es K y cada línea es un umbral.
+
+**Valores de K** (`--retriever-ks`, default `3,5,10,20,30`, el rango de la sesión en vivo). El curso propone un K moderado y estable (10) y dejar que el umbral haga el resto: subir K por reflejo multiplica el costo del prompt (cada chunk son 200-400 tokens) y mete ruido («lost in the middle»).
+
+**Umbrales** (`--thresholds`, default `0.5,0.6,0.7,0.8`, los del curso). Cada uno se aplica como `distancia < umbral`. *Sugerencia:* los del curso están pensados para consultas reales; como acá las consultas son chunks de la tabla (más parecidos entre sí), sumá valores cerca del umbral sugerido por el perfil de distancias para ver el efecto.
+
+**Columna para precisión y diversidad** (`--relevant-same`, opcional, por ejemplo `document_id` o la columna de sector). Si la indicás, aparecen las métricas que comparan lo devuelto con la consulta.
+
+Qué muestra cada tabla y cómo leerla:
+
+| # | Métrica | Qué es | Cómo leerla |
+|---|---|---|---|
+| ① | **Chunks devueltos** | Cuántos entran de verdad al contexto (media) | Si es igual a K en toda la fila, ese umbral no filtra nada. Si se aplana, está descartando chunks poco parecidos. Es lo que pagás en tokens |
+| ② | **low_confidence** | % de consultas con cero resultados | Información válida para el curso. Si es muy alta, el umbral es demasiado estricto o el índice pierde los vecinos cercanos (mirá la alcanzabilidad) |
+| ③ | **Precisión** | De lo devuelto, qué fracción comparte la columna con la consulta (el «% del sector correcto» del curso) | El curso la prioriza sobre el recall en estimaciones. Baja cuando el umbral es laxo o K es grande |
+| ④ | **F1** | `2·P·R/(P+R)`, con recall = de todos los que comparten la columna, cuántos se devolvieron | La ★ marca el mayor (ante empate, menor K y umbral más estricto). Una consulta sin resultados suma F1 = 0 |
+| ⑤ | **Diversidad** | Valores distintos de la columna entre lo devuelto (media) | ~1 con K=10 = **resultados clónicos**: los diez chunks salen del mismo presupuesto y la estimación se apoya en un solo caso |
+| ⑥ | **Latencia** | Mediana en ms de la búsqueda «primero los K, después el umbral» | Debería quedar en pocos milisegundos con el índice |
+| ⑦ | **¿Dónde va el umbral en el SQL?** | La forma `WHERE` del curso contra la subconsulta, con el K de `--k` | Ver abajo: la forma `WHERE` puede ser cientos de veces más lenta |
+
+> El curso aclara que no hay parámetros «óptimos» universales: lo que sirve hoy en tu corpus puede no servir en seis meses. Usá la grilla para **entender la sensibilidad** a cada palanca: si cambiás el umbral de 0,6 a 0,5, qué pasa con los chunks devueltos (el costo) y con el % de `low_confidence`.
+
+#### La trampa del umbral en el `WHERE`
+
+Las dos formas devuelven los K más cercanos que pasan el umbral:
+
+```sql
+-- Forma WHERE (la del curso)
+SELECT id, embedding <=> :q AS distance FROM chunks
+WHERE embedding <=> :q < :umbral
+ORDER BY embedding <=> :q LIMIT :k;
+
+-- Subconsulta: primero los K, después el umbral
+SELECT * FROM (
+  SELECT id, embedding <=> :q AS distance FROM chunks
+  ORDER BY embedding <=> :q LIMIT :k
+) top
+WHERE distance < :umbral;
+```
+
+Pero no tardan lo mismo. Desde pgvector 0.8 existen los **iterative scans** (en pgvector 1.0 vienen activados: `hnsw.iterative_scan = strict_order`): si el `WHERE` descarta candidatos y todavía no hay K, el índice **sigue recorriendo el grafo** hasta juntar K o visitar `hnsw.max_scan_tuples` (20.000 por defecto). Justo en las consultas con pocos o ningún resultado, las de `low_confidence`, la forma `WHERE` tarda cientos de milisegundos. La subconsulta nunca mira más allá de los K del `LIMIT`.
+
+Opciones, de la más simple a la más fina:
+
+1. Escribir la búsqueda como **subconsulta** (mismo resultado, latencia estable).
+2. `SET hnsw.iterative_scan = off;` en la conexión del retriever (el `WHERE` se vuelve un filtro sobre los candidatos de `ef_search`).
+3. Bajar `hnsw.max_scan_tuples` para acotar el peor caso.
+
+Los iterative scans sí tienen sentido cuando filtrás por **metadata** (sector, año, tipo de chunk) y querés K resultados que cumplan el filtro: ahí seguir buscando es justo lo que querés. Para el umbral de distancia, en cambio, los candidatos llegan ordenados por distancia: pasado el umbral, seguir buscando no encuentra nada mejor.
 
 ### Cómo se aplica lo que recomienda
 
@@ -150,8 +205,10 @@ La herramienta **solo mide**: no cambia nada en tu base. Cuando encontrás un va
 | **`m` y `ef_construction`** | Del índice | La migración o el script que crea el índice: `WITH (m = 16, ef_construction = 128)` | Reconstruir el índice: `CREATE INDEX` nuevo (o `REINDEX`); en producción, `CREATE INDEX CONCURRENTLY` para no bloquear escrituras |
 | **`halfvec`** | Del índice **y** de la consulta | Un índice sobre `(embedding::halfvec(N))` + la consulta ordenando por esa misma expresión | Crear el índice de expresión y cambiar la consulta: un índice de expresión solo lo usan las consultas con **la misma** expresión |
 | **k** (el top-K óptimo) | De la consulta | El endpoint o servicio de búsqueda (el `LIMIT`) | En tu código: el `LIMIT k` o el default del parámetro del endpoint |
-| **Umbral de distancia coseno** | De la consulta | El servicio de búsqueda, como filtro después de ordenar | `WHERE embedding <=> :consulta <= 0.6` o filtrar en tu código los resultados con distancia mayor al umbral; idealmente en la configuración (por ejemplo, una variable de entorno), no fijo en el código |
+| **K y umbral del retriever** (modo retriever) | De la consulta | El servicio de búsqueda y su configuración | K como `LIMIT`, umbral como filtro, y la respuesta con `low_confidence: true` cuando no queda ningún resultado |
+| **Umbral de distancia coseno** | De la consulta | El servicio de búsqueda | Como filtro **después** de los K: `SELECT * FROM (... ORDER BY embedding <=> :q LIMIT :k) top WHERE distance < 0.6`. Con `WHERE embedding <=> :q < 0.6` directo funciona igual pero puede ser cientos de veces más lento (ver «Modo retriever»). Idealmente en la configuración (una variable de entorno), no fijo en el código |
 | **Índice parcial por grupo** (si un `--where` salió mal) | Del índice | La migración del índice | `CREATE INDEX ... WHERE tipo = 'real'`, y la consulta con **el mismo** `WHERE` |
+| **`hnsw.iterative_scan`, `hnsw.max_scan_tuples`** | De la consulta (por sesión) | Igual que `ef_search`: la configuración de la conexión o el rol | `SET hnsw.iterative_scan = off;` o `SET hnsw.max_scan_tuples = 1000;` en la conexión del retriever, si mantenés el umbral en el `WHERE` |
 | **`random_page_cost`** | Del servidor | `postgresql.conf`, los flags `-c` del `docker-compose.yml` o la consola del proveedor | `ALTER SYSTEM SET random_page_cost = 1.1;` + `SELECT pg_reload_conf();` (no hace falta reiniciar), o el flag `-c random_page_cost=1.1` en Docker |
 | **Memoria** (`shared_buffers`, `maintenance_work_mem`, ...) | Del servidor | Ídem | `shared_buffers` necesita reiniciar Postgres; `maintenance_work_mem` se puede subir solo para la sesión que construye el índice |
 
@@ -169,6 +226,7 @@ La herramienta **solo mide**: no cambia nada en tu base. Cuando encontrás un va
 | **Barrido de ef_search** | La fila con ★ | Si el recall del ★ es bajo (menos de 0,95), el problema no es `ef_search` |
 | **Inventario** | Tamaños, `scans`, operator class | `scans = 0` en un índice vectorial que ya recibió búsquedas = no se está usando |
 | **Perfil de distancias** | El histograma y el umbral sugerido (el valle) | Si no hay valle, tus datos no separan bien relevantes de ruido: elegí el umbral a mano y validalo con consultas reales |
+| **Modo retriever** | Primero la alerta de latencia (⑦); después cómo bajan los chunks devueltos (①) y sube el `low_confidence` (②) al bajar el umbral | Diversidad ~1 = resultados clónicos. Un umbral que no filtra nada en ninguna fila = probá valores más bajos |
 | **Top-K óptimo** | El K con ★ y su F1 | Si el F1 exacto es mucho mayor que el del índice, el índice pierde relevantes. Si los dos son bajos, el umbral no separa bien |
 
 Los chequeos:
@@ -180,6 +238,7 @@ Los chequeos:
 | `reachability` | ¿Hay vectores que ninguna búsqueda encuentra? | Busca cada vector con **su propio vector**: debería volver él mismo, a distancia 0 |
 | `recall` | ¿Cuántos vecinos verdaderos devuelve el índice? | recall@k contra la búsqueda exacta, con un `ef_search` |
 | `sweep` | ¿Qué `ef_search` conviene? | El chequeo `recall` repetido para cada valor de la lista |
+| `retriever` | ¿Cómo se comporta el retriever del curso (top-K + umbral)? | La búsqueda real para cada combinación de K y umbral: chunks devueltos, `low_confidence`, precisión, F1, diversidad y latencia de las dos formas del SQL |
 | `topk` | ¿Cuántos resultados conviene pedir? | Perfil de distancias (umbral sugerido) + precision@K, recall@K y F1 para cada K, con el índice y con la búsqueda exacta |
 
 **Glosario rápido**
@@ -200,6 +259,8 @@ pgvector-health sweep --table chunks --where "tipo = 'real'" --sample 300 --k 5
 pgvector-health topk --table chunks                           # perfil de distancias: umbral sugerido
 pgvector-health topk --table chunks --threshold 0.6 --ks 1,3,5,10,20
 pgvector-health topk --table chunks --relevant-same document_id
+pgvector-health retriever --table chunks --relevant-same document_id            # grilla del curso
+pgvector-health retriever --table chunks --thresholds 0.2,0.3,0.5 --retriever-ks 3,10
 pgvector-health all --table chunks --json > reporte.json      # para guardar o automatizar
 ```
 
@@ -219,12 +280,14 @@ El DSN también se toma de las variables `PGVH_DSN` o `DATABASE_URL`.
 | `--efs` | `10,20,40,80,120,200` | Valores de `ef_search` para `sweep` |
 | `--ks` | `1,3,5,10,15,20,30,50` | Valores de K para `topk` |
 | `--threshold` | (ninguno) | `topk`: distancia coseno máxima para que un resultado sea relevante. Sin él, `topk` muestra el perfil de distancias y el umbral sugerido |
-| `--relevant-same` | (ninguno) | `topk`: relevante = comparte el valor de esta columna (alternativa a `--threshold`) |
+| `--relevant-same` | (ninguno) | `topk`: relevante = comparte el valor de esta columna (alternativa a `--threshold`). `retriever`: columna para precisión, F1 y diversidad |
+| `--retriever-ks` | `3,5,10,20,30` | `retriever`: valores de K (el techo del `LIMIT`) |
+| `--thresholds` | `0.5,0.6,0.7,0.8` | `retriever`: umbrales de distancia coseno a probar |
 | `--json` | | Salida en JSON |
 
 ## 8. Cuánto tarda y qué carga genera
 
-Cada vector de la muestra corre **una búsqueda exacta** (recorre toda la tabla) más una con el índice por cada `ef_search` del barrido. Con 30.000 vectores de 1536 dimensiones, una búsqueda exacta tarda ~150-200 ms: una muestra de 100 lleva unos 20 segundos. En tablas grandes, empezá con una muestra chica y **no lo corras en el pico de uso de una base de producción**.
+Cada vector de la muestra corre **una búsqueda exacta** (recorre toda la tabla) más una con el índice por cada `ef_search` del barrido. Con 30.000 vectores de 1536 dimensiones, una búsqueda exacta tarda ~150-200 ms: una muestra de 100 lleva unos 20 segundos. El modo retriever hace una sola búsqueda por consulta para la grilla, pero mide la latencia de la forma `WHERE` sobre 10 consultas por umbral: si esa forma es lenta (hasta ~1 s por consulta), suma unos segundos por umbral. En tablas grandes, empezá con una muestra chica y **no lo corras en el pico de uso de una base de producción**.
 
 ## 9. Qué detecta, en detalle
 
@@ -232,6 +295,8 @@ Cada vector de la muestra corre **una búsqueda exacta** (recorre toda la tabla)
 - **Operador desalineado.** Un índice `vector_cosine_ops` solo sirve consultas con `<=>`. Con `<->`, Postgres recorre la tabla entera sin ningún error.
 - **Nodos inalcanzables.** HNSW poda conexiones al construir el grafo. Con datos de distribución muy desigual (por ejemplo, un bloque denso de casi duplicados junto a una minoría distinta), algunos nodos quedan sin conexiones que lleguen a ellos y ninguna búsqueda los devuelve. Opciones: quitar casi duplicados, reconstruir el índice con más `m` y `ef_construction` (ayuda poco si la distribución es muy desigual) o un índice parcial por grupo (`CREATE INDEX ... WHERE tipo = 'real'`) para la minoría que importa.
 - **`ef_search` mal calibrado.** El recall se satura y la latencia sigue creciendo: el barrido marca el valor más chico pasado el codo.
+- **Umbral en el `WHERE` con iterative scans.** Con pgvector 1.0, una búsqueda con el umbral en el `WHERE` que no junta K resultados recorre hasta 20.000 candidatos: 300-700 ms en vez de 2 ms, justo en las consultas de `low_confidence`. El modo retriever lo mide y propone la subconsulta.
+- **Resultados clónicos.** Los K resultados salen del mismo documento: la diversidad del modo retriever lo muestra.
 - **K mal elegido.** Un K fijo «por las dudas» (10, 20) trae ruido cuando cada consulta tiene pocos relevantes; uno muy chico los pierde. El F1 marca el equilibrio, y la comparación contra la búsqueda exacta separa «K mal elegido» de «índice que pierde resultados».
 
 ### El caso que la motivó
@@ -241,7 +306,8 @@ Sobre una tabla de 30.060 chunks (60 reales y 30.000 sintéticos casi duplicados
 - el índice HNSW recién creado no se usaba (`scans = 0`): 238 MB de vectores en TOAST contra 11 MB de tabla; con `random_page_cost = 1.1` pasó a usarse (~141 ms → ~3,6 ms);
 - **39 de los 60 chunks reales eran inalcanzables** (20 aun con `ef_search = 1000`), incluido el mejor resultado de una consulta;
 - el recall@5 de los chunks reales iba de 0,43 a 0,68, mientras que una muestra al azar (casi toda sintética) daba 0,99: el problema solo aparecía midiendo el grupo correcto;
-- con el umbral sugerido por el valle (0,19 entre chunks), el top-K óptimo era K=2-3 con F1 0,31 por el índice contra 0,87-0,90 con la búsqueda exacta: la diferencia era culpa de los nodos inalcanzables, no del K.
+- con el umbral sugerido por el valle (0,19 entre chunks), el top-K óptimo era K=2-3 con F1 0,31 por el índice contra 0,87-0,90 con la búsqueda exacta: la diferencia era culpa de los nodos inalcanzables, no del K;
+- en el modo retriever, con umbral < 0,3 y K=10, la forma `WHERE` del curso tardaba ~300-680 ms de mediana (hasta 1 s) contra ~2-5 ms de la subconsulta: los iterative scans de pgvector 1.0 recorrían 20.000 candidatos en cada consulta sin resultados suficientes.
 
 ## 10. Problemas frecuentes
 

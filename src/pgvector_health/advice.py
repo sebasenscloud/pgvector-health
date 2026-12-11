@@ -99,6 +99,17 @@ def from_report(report: dict) -> list[Advice]:
                     "El umbral es demasiado estricto: subilo (mirá el perfil de distancias).",
                 )
             )
+        elif topk.avg_relevant > 2 * max(r.k for r in topk.results):  # recall imposible
+            advice.append(
+                Advice(
+                    "atención",
+                    "El umbral es demasiado laxo: casi todo es relevante",
+                    f"Con «{topk.relevance}» hay {topk.avg_relevant:.0f} relevantes por consulta, "
+                    f"más del doble del K más grande ({max(r.k for r in topk.results)}): "
+                    "el recall no puede subir y el F1 queda bajo con cualquier K. Bajá el "
+                    "umbral (mirá el perfil de distancias: el umbral sugerido es el valle).",
+                )
+            )
         else:
             detail = (
                 f"Con relevancia «{topk.relevance}» hay {topk.avg_relevant:.1f} relevantes por "
@@ -129,4 +140,71 @@ def from_report(report: dict) -> list[Advice]:
                     "Quedan fuera del F1. Si son muchas, el umbral es estricto para ese grupo.",
                 )
             )
+    grid = report.get("retriever")
+    if grid:
+        advice.extend(_retriever_advice(grid))
     return advice
+
+
+def _retriever_advice(grid) -> list[Advice]:
+    from pgvector_health.checks import retriever_filters_nothing
+
+    items = []
+    slow = [w for w in grid.where_latency if w.slow]
+    if slow:
+        worst = max(slow, key=lambda w: w.where_ms)
+        items.append(
+            Advice(
+                "alerta",
+                "El umbral en el WHERE vuelve lenta la búsqueda",
+                f"Con umbral < {worst.threshold:g} la forma del curso tarda {worst.where_ms:.0f} "
+                f"ms de mediana (máx {worst.where_max_ms:.0f}) contra {worst.subquery_ms:.1f} ms "
+                "pidiendo primero los K y filtrando después. Causa: con iterative scans "
+                f"(hnsw.iterative_scan={grid.settings.get('hnsw.iterative_scan', '?')}), si pasan "
+                "menos de K el índice sigue recorriendo hasta hnsw.max_scan_tuples "
+                f"({grid.settings.get('hnsw.max_scan_tuples', '?')}). Opciones: escribir la "
+                "búsqueda como subconsulta (SELECT * FROM (... ORDER BY ... LIMIT K) top WHERE "
+                "distance < umbral), o bajar hnsw.max_scan_tuples, o SET hnsw.iterative_scan = "
+                "off en esa conexión.",
+            )
+        )
+    if retriever_filters_nothing(grid):
+        items.append(
+            Advice(
+                "atención",
+                "Ningún umbral filtra: siempre vuelven K resultados",
+                "Todas las distancias de la muestra quedan por debajo de los umbrales probados. "
+                "Pasa con esta herramienta porque las consultas son chunks de la tabla (más "
+                "parecidos entre sí que una pregunta real). Probá umbrales cerca del sugerido "
+                "por el perfil de distancias para ver el efecto, y validá los del curso "
+                "(0.5-0.8) con consultas reales.",
+            )
+        )
+    best = grid.best
+    if best:
+        items.append(
+            Advice(
+                "ok" if best.f1 >= 0.7 else "atención",
+                f"Mejor combinación del retriever: K={best.k}, umbral < {best.threshold:g} "
+                f"(F1 {best.f1:.2f})",
+                f"Devuelve {best.returned:.1f} chunks en promedio, con precisión "
+                f"{best.precision:.2f} y {best.low_confidence:.0%} de consultas en "
+                "low_confidence. El curso aclara que no hay parámetros «óptimos» universales: "
+                "usalo para ver la sensibilidad a cada palanca, y si dudás entre dos "
+                "combinaciones parecidas, elegí la de más precisión.",
+            )
+        )
+    high_low_conf = [c for c in grid.cells if c.low_confidence >= 0.5]
+    if high_low_conf and not retriever_filters_nothing(grid):
+        strictest = max(high_low_conf, key=lambda c: c.threshold)
+        items.append(
+            Advice(
+                "atención",
+                f"Con umbral < {strictest.threshold:g} la mitad o más de las consultas queda sin "
+                "resultados",
+                "Para el curso, cero resultados es información válida (low_confidence), no un "
+                "error. Pero si pasa en la mayoría, el umbral es demasiado estricto para tu "
+                "corpus, o el índice pierde los vecinos cercanos (mirá la alcanzabilidad).",
+            )
+        )
+    return items

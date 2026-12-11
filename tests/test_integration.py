@@ -114,3 +114,21 @@ def test_optimal_k_by_shared_column(conn):
 
     assert report.avg_relevant == 49  # 50 filas por grupo, menos la consulta
     assert report.queries_without_relevant == 0
+
+
+def test_retriever_grid_respects_k_and_threshold(conn):
+    ids = checks.sample_ids(conn, TARGET, 12)
+    grid = checks.retriever_grid(
+        conn, TARGET, ids, [3, 10], [0.3, 2.0], relevant_same="grp", latency_sample=3
+    )
+
+    by_key = {(c.threshold, c.k): c for c in grid.cells}
+    assert len(grid.cells) == 4
+    # Umbral 2 (el máximo del coseno) no filtra nada: vuelven K.
+    assert by_key[(2.0, 3)].returned == 3 and by_key[(2.0, 10)].returned == 10
+    # Un umbral más estricto nunca devuelve más; K es un techo.
+    assert by_key[(0.3, 10)].returned <= by_key[(2.0, 10)].returned
+    assert by_key[(0.3, 3)].returned <= 3
+    assert all(0 <= c.precision <= 1 and c.distinct >= 0 for c in grid.cells)
+    assert [w.threshold for w in grid.where_latency] == [0.3, 2.0]
+    assert "hnsw.max_scan_tuples" in grid.settings

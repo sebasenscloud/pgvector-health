@@ -22,7 +22,9 @@ CHECKS = {
     "reachability": "Nodos inalcanzables",
     "sweep": "Barrido de ef_search (recall y latencia)",
     "topk": "Top-K óptimo (F1: precisión vs recall)",
+    "retriever": "Modo retriever: K × umbral (sesión 9)",
 }
+THRESHOLD_CHOICES = [round(0.05 * i, 2) for i in range(1, 21)]
 K_CHOICES = [1, 2, 3, 4, 5, 10, 15, 20, 30, 50]
 # Sesión 9 del curso: con embeddings de OpenAI y consultas reales, el valle entre
 # relevantes y ruido suele caer entre 0.5 y 0.7 de distancia coseno.
@@ -55,10 +57,15 @@ Además revisa si Postgres **usa** el índice en una búsqueda normal, si hay ve
 **ninguna búsqueda alcanza**, y qué **ef_search** (cuántos candidatos explora cada búsqueda)
 da el mejor equilibrio entre recall y velocidad.
 
-Por último, el **top-K óptimo**: cuántos resultados conviene pedir en cada búsqueda. Se
+Después, el **top-K óptimo**: cuántos resultados conviene pedir en cada búsqueda. Se
 define qué es relevante (distancia coseno bajo un **umbral**) y para cada K se mide
 **precisión** (cuántos de los K son relevantes), **recall** (cuántos relevantes entraron en
 los K) y su equilibrio, el **F1 = 2·P·R / (P+R)**.
+
+Y el **modo retriever** (sesión 9): simula la búsqueda del curso, que trae los K más cercanos
+**que además pasan el umbral**, para una grilla de K × umbral. Muestra cuántos chunks entran
+de verdad, cuántas consultas quedan sin resultados (`low_confidence`), la precisión, la
+diversidad y la latencia, incluida la trampa de poner el umbral en el `WHERE`.
 
 Cada campo de abajo tiene su explicación en **ⓘ** y un valor sugerido.
         """
@@ -215,7 +222,7 @@ with topk_left:
         "¿Qué cuenta como relevante?",
         ["distance", "same"],
         format_func={
-            "distance": "Distancia coseno menor o igual a un umbral",
+            "distance": "Distancia coseno menor que un umbral",
             "same": "Comparte una columna con la consulta",
         }.get,
         help="Para medir precisión y recall hace falta saber qué resultados son correctos. Sin "
@@ -230,8 +237,8 @@ with topk_left:
             step=0.01,
             format="%.3f",
             value=float(st.session_state.get("suggested_threshold") or DEFAULT_THRESHOLD),
-            help="Un resultado es relevante si su distancia coseno a la consulta es menor o "
-            "igual a este valor. Distancia coseno = 1 - similitud: 0 = idénticos, 1 = sin "
+            help="Un resultado es relevante si su distancia coseno a la consulta es menor que "
+            "este valor. Distancia coseno = 1 - similitud: 0 = idénticos, 1 = sin "
             "relación, 2 = opuestos. El K óptimo depende directamente de este valor.",
         )
         st.caption(
@@ -288,6 +295,58 @@ with topk_right:
             "más bajas que las de una consulta real; validá el umbral con consultas reales."
         )
 
+st.markdown("**Modo retriever: K × umbral (sesión 9)**")
+st.caption(
+    "Simula la búsqueda del retriever del curso: los K más cercanos que además están por "
+    "debajo del umbral. K es un techo y el umbral decide cuántos entran de verdad (a veces K, "
+    "a veces 3, a veces 0 → low_confidence). Se prueba cada combinación de K y umbral."
+)
+retriever_left, retriever_right = st.columns(2)
+with retriever_left:
+    retriever_ks = st.multiselect(
+        "Valores de K (techo del LIMIT)",
+        K_CHOICES,
+        default=list(checks.RETRIEVER_KS),
+        help="Cuántos chunks como máximo pide el retriever. El curso propone un K moderado y "
+        "estable (10) y que el umbral haga el resto: subir K por reflejo multiplica el costo "
+        "del prompt y mete ruido («lost in the middle»).",
+    )
+    st.caption("Sugerencia: 3, 5, 10, 20 y 30, el rango que explora la sesión en vivo.")
+    suggested = st.session_state.get("suggested_threshold")
+    threshold_options = sorted(set(THRESHOLD_CHOICES) | ({suggested} if suggested else set()))
+    retriever_thresholds = st.multiselect(
+        "Umbrales de distancia coseno a probar",
+        threshold_options,
+        default=list(checks.RETRIEVER_THRESHOLDS),
+        help="Cada umbral se aplica como «distancia < umbral»: los chunks más lejanos no "
+        "entran al contexto aunque sobre lugar en K. Distancia coseno: 0 = idénticos, 1 = sin "
+        "relación, 2 = opuestos.",
+    )
+    st.caption(
+        "Sugerencia: 0.5, 0.6, 0.7 y 0.8 (los del curso, pensados para consultas reales)"
+        + (
+            f"; con esta herramienta (chunk contra chunk) sumá valores cerca del umbral "
+            f"sugerido ({suggested})."
+            if suggested
+            else "; calculá el umbral sugerido arriba y sumá valores cerca de él."
+        )
+    )
+with retriever_right:
+    retriever_column = st.text_input(
+        "Columna para precisión y diversidad (opcional)",
+        value="document_id",
+        help="Si la completás, un chunk devuelto «es correcto» cuando comparte el valor de "
+        "esta columna con la consulta (el «% del sector correcto» del curso), y la diversidad "
+        "cuenta cuántos valores distintos aparecen entre los resultados. Vacío = solo chunks "
+        "devueltos, low_confidence y latencia.",
+    )
+    st.caption("Sugerencia: document_id (mismo presupuesto) o, si la tenés, la columna de sector.")
+    st.caption(
+        f"El K de referencia para comparar dónde va el umbral en el SQL es el campo «k» de "
+        f"arriba ({int(k)}). La latencia se mide sobre las primeras "
+        f"{checks.LATENCY_SAMPLE} consultas de la muestra."
+    )
+
 run = st.button("3 · Analizar", type="primary", disabled=not (dsn and table and selected))
 
 # --- resultados -----------------------------------------------------------------------
@@ -325,6 +384,17 @@ if run:
                 )
                 report["topk"] = checks.optimal_k(
                     conn, target, ids, sorted(ks), relevance, int(ef_search)
+                )
+            if "retriever" in selected and retriever_ks and retriever_thresholds:
+                report["retriever"] = checks.retriever_grid(
+                    conn,
+                    target,
+                    ids,
+                    sorted(retriever_ks),
+                    sorted(retriever_thresholds),
+                    retriever_column or None,
+                    int(ef_search),
+                    reference_k=int(k),
                 )
     except checks.IndexNotUsedError as error:
         st.error(f"No se pudo medir el índice: {error}")
@@ -425,3 +495,145 @@ if run:
         )
         st.dataframe(frame, hide_index=True, use_container_width=True)
         st.line_chart(frame.set_index("K")[["precision@K", "recall@K", "F1", "F1 exacto"]])
+
+
+def _pivot(grid: checks.RetrieverGrid, field: str) -> pd.DataFrame:
+    """Filas = umbral, columnas = K (para leer cómo se mueve cada métrica)."""
+    frame = pd.DataFrame(
+        [{"umbral": f"< {c.threshold:g}", "K": c.k, field: getattr(c, field)} for c in grid.cells]
+    )
+    return frame.pivot(index="umbral", columns="K", values=field)
+
+
+def _by_k(grid: checks.RetrieverGrid, field: str) -> pd.DataFrame:
+    """Una línea por umbral, con K en el eje horizontal."""
+    frame = pd.DataFrame(
+        [{"K": c.k, "umbral": f"< {c.threshold:g}", field: getattr(c, field)} for c in grid.cells]
+    )
+    return frame.pivot(index="K", columns="umbral", values=field)
+
+
+if run and (grid := report.get("retriever")):
+    st.subheader("Modo retriever: K × umbral (sesión 9)")
+    st.caption(
+        f"{grid.queries} consultas · ef_search {grid.ef_search} · "
+        + ", ".join(f"{name}={value}" for name, value in grid.settings.items())
+        + ". En los gráficos, el eje horizontal es K y cada línea es un umbral; en las "
+        "tablas, filas = umbral y columnas = K."
+    )
+    if best := grid.best:
+        a, b, c, d = st.columns(4)
+        a.metric("Mejor K", best.k)
+        b.metric("Mejor umbral", f"< {best.threshold:g}")
+        c.metric("F1", f"{best.f1:.2f}")
+        d.metric("Precisión", f"{best.precision:.2f}")
+
+    views = [
+        (
+            "Chunks devueltos",
+            "returned",
+            "Cuántos chunks entran de verdad al contexto (media). K es un techo: si la línea "
+            "sigue a K (3, 5, 10...), ese umbral no filtra nada; si se aplana, el umbral está "
+            "descartando los chunks poco parecidos. Es el número que pagás en tokens.",
+            "{:.1f}",
+        ),
+        (
+            "low_confidence",
+            "low_confidence",
+            "Fracción de consultas sin ningún resultado. Para el curso es información "
+            "válida: el endpoint responde low_confidence=true y no se llama al generador "
+            "(mejor un «no sé» que una estimación inventada). Si es muy alta, el umbral es "
+            "demasiado estricto o el índice pierde los vecinos cercanos.",
+            "{:.0%}",
+        ),
+    ]
+    if grid.relevance_column:
+        col = grid.relevance_column
+        views += [
+            (
+                "Precisión",
+                "precision",
+                f"De lo devuelto, qué fracción comparte {col} con la consulta (el «% del "
+                "sector correcto» del curso). Baja cuando el umbral es laxo o K es grande. El "
+                "curso la prioriza sobre el recall en estimaciones.",
+                "{:.2f}",
+            ),
+            (
+                "F1",
+                "f1",
+                f"F1 = 2·P·R/(P+R), con recall = de todos los que comparten {col}, cuántos se "
+                "devolvieron. Equilibra traer lo correcto (precisión) con no perder nada "
+                "(recall). Una consulta sin resultados suma F1 = 0.",
+                "{:.2f}",
+            ),
+            (
+                "Diversidad",
+                "distinct",
+                f"Valores distintos de {col} entre lo devuelto (media). Si con K=10 da ~1, "
+                "los diez resultados salen del mismo documento: «resultados clónicos», la "
+                "estimación se apoya en un solo caso aunque parezcan diez.",
+                "{:.1f}",
+            ),
+        ]
+    views.append(
+        (
+            "Latencia",
+            "latency_ms",
+            "Mediana en milisegundos de la búsqueda «primero los K, después el umbral». La "
+            "comparación con la forma WHERE está abajo.",
+            "{:.1f}",
+        )
+    )
+    for tab, (_, field, explanation, fmt) in zip(
+        st.tabs([title for title, *_ in views]), views, strict=True
+    ):
+        with tab:
+            st.caption(explanation)
+            st.line_chart(_by_k(grid, field), height=260)
+            st.dataframe(_pivot(grid, field).style.format(fmt), use_container_width=True)
+
+    st.markdown("**¿Dónde va el umbral en el SQL?**")
+    st.caption(
+        "Las dos formas devuelven los K más cercanos por debajo del umbral, pero no tardan lo "
+        "mismo. Con iterative scans (activados por defecto en pgvector 1.0), si el WHERE deja "
+        "pasar menos de K, el índice sigue recorriendo el grafo hasta hnsw.max_scan_tuples: "
+        "justo las consultas con pocos o ningún resultado son las más lentas."
+    )
+    left_sql, right_sql = st.columns(2)
+    left_sql.code(
+        "-- Forma WHERE (la del curso)\n"
+        "SELECT id, embedding <=> :q AS distance\n"
+        "FROM chunks\n"
+        "WHERE embedding <=> :q < :umbral\n"
+        "ORDER BY embedding <=> :q\n"
+        "LIMIT :k;",
+        language="sql",
+    )
+    right_sql.code(
+        "-- Subconsulta: primero los K, después el umbral\n"
+        "SELECT * FROM (\n"
+        "  SELECT id, embedding <=> :q AS distance\n"
+        "  FROM chunks\n"
+        "  ORDER BY embedding <=> :q\n"
+        "  LIMIT :k\n"
+        ") top\n"
+        "WHERE distance < :umbral;",
+        language="sql",
+    )
+    where_frame = pd.DataFrame(
+        [
+            {
+                "umbral": f"< {w.threshold:g}",
+                "WHERE (mediana ms)": round(w.where_ms, 1),
+                "WHERE (máx ms)": round(w.where_max_ms, 1),
+                "subconsulta (mediana ms)": round(w.subquery_ms, 1),
+                "": "⚠ lenta" if w.slow else "",
+            }
+            for w in grid.where_latency
+        ]
+    )
+    st.bar_chart(
+        where_frame.set_index("umbral")[["WHERE (mediana ms)", "subconsulta (mediana ms)"]],
+        height=240,
+    )
+    st.dataframe(where_frame, hide_index=True, use_container_width=True)

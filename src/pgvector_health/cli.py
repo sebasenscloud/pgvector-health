@@ -6,7 +6,9 @@ Chequeos:
   reachability  ¿cada vector de la muestra se encuentra a sí mismo por el índice?
   recall        recall@k del índice contra búsqueda exacta, con un ef_search
   sweep         recall y latencia para varios ef_search, con recomendación
-  all           todo lo anterior
+  topk          el top-K óptimo por F1 (precisión vs recall), con el perfil de
+                distancias para elegir el umbral de relevancia
+  all           todo lo anterior (topk solo si se definió --threshold o --relevant-same)
 
 El DSN sale de --dsn o de las variables PGVH_DSN / DATABASE_URL. Acepta URLs de
 SQLAlchemy (postgresql+asyncpg://...) y les quita el driver.
@@ -91,12 +93,68 @@ def render_sweep(results: list[checks.RecallResult]) -> str:
     return format_table(["ef_search", f"recall@{k}", "índice_ms", "exacto_ms", "recomendado"], rows)
 
 
+def _bar(count: int, top: int, width: int = 40) -> str:
+    return "█" * max(1 if count else 0, round(width * count / top)) if top else ""
+
+
+def render_profile(profile: checks.DistanceProfile) -> str:
+    rows = [
+        [str(rank), f"{median:.4f}", f"{p90:.4f}"]
+        for rank, median, p90 in zip(profile.ranks, profile.median, profile.p90, strict=True)
+    ]
+    lines = [format_table(["vecino n°", "distancia mediana", "distancia p90"], rows), ""]
+    top = max((c for _, c in profile.histogram), default=0)
+    lines.append("Distribución de las distancias de los 50 vecinos más cercanos (coseno: 0-2):")
+    for start, count in profile.histogram:
+        mark = (
+            "  ← umbral sugerido (valle)"
+            if profile.suggested_threshold is not None
+            and start < profile.suggested_threshold <= start + checks.HISTOGRAM_BIN
+            else ""
+        )
+        lines.append(f"  {start:4.2f} {_bar(count, top)} {count}{mark}")
+    if profile.suggested_threshold is None:
+        lines.append(
+            "No se ve un valle claro entre dos grupos: elegí el umbral a mano (en embeddings "
+            "de OpenAI, con consultas reales, suele caer entre 0.5 y 0.7)."
+        )
+    else:
+        lines.append(f"Umbral sugerido (--threshold): {profile.suggested_threshold}")
+    return "\n".join(lines)
+
+
+def render_topk(report: checks.TopKReport) -> str:
+    best = report.best
+    rows = [
+        [
+            str(r.k),
+            f"{r.precision:.3f}",
+            f"{r.recall:.3f}",
+            f"{r.f1:.3f}",
+            f"{r.exact_f1:.3f}",
+            "★" if best and r.k == best.k else "",
+        ]
+        for r in report.results
+    ]
+    header = (
+        f"Relevancia: {report.relevance} · consultas evaluadas "
+        f"{report.queries - report.queries_without_relevant}/{report.queries} · "
+        f"relevantes por consulta (media) {report.avg_relevant:.1f} · ef_search {report.ef_search}"
+    )
+    return (
+        header
+        + "\n"
+        + format_table(["K", "precision@K", "recall@K", "F1", "F1 exacto", "óptimo"], rows)
+    )
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="pgvector-health", description="Salud de índices vectoriales de pgvector."
     )
     parser.add_argument(
-        "check", choices=["inventory", "planner", "reachability", "recall", "sweep", "all"]
+        "check",
+        choices=["inventory", "planner", "reachability", "recall", "sweep", "topk", "all"],
     )
     parser.add_argument(
         "--dsn", default=os.environ.get("PGVH_DSN") or os.environ.get("DATABASE_URL")
@@ -111,6 +169,18 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--k", type=int, default=10)
     parser.add_argument("--ef", type=int, default=40, help="ef_search para recall/reachability")
     parser.add_argument("--efs", default="10,20,40,80,120,200", help="valores para sweep")
+    parser.add_argument("--ks", default="1,3,5,10,15,20,30,50", help="valores de K para topk")
+    parser.add_argument(
+        "--threshold",
+        type=float,
+        default=None,
+        help="topk: distancia máxima para que un resultado sea relevante (coseno: 1 - similitud)",
+    )
+    parser.add_argument(
+        "--relevant-same",
+        default=None,
+        help="topk (alternativa): relevante = comparte el valor de esta columna (ej. document_id)",
+    )
     parser.add_argument("--json", action="store_true", help="salida JSON")
     return parser
 
@@ -119,8 +189,15 @@ def run(args: argparse.Namespace) -> dict:
     target = Target(args.table, args.column, args.id_column, args.metric, args.where)
     report: dict = {}
     with connect(args.dsn) as conn:
-        wanted = {"inventory", "planner", "reachability", "recall", "sweep"}
+        relevance = None
+        if args.relevant_same:
+            relevance = checks.Relevance("same", column=args.relevant_same)
+        elif args.threshold is not None:
+            relevance = checks.Relevance("distance", threshold=args.threshold)
+        wanted = {"inventory", "planner", "reachability", "recall", "sweep", "topk"}
         selected = wanted if args.check == "all" else {args.check}
+        if args.check == "all" and relevance is None:
+            selected = (selected - {"topk"}) | {"profile"}
         if "inventory" in selected:
             report["inventory"] = checks.inventory(conn, target)
         ids = (
@@ -141,6 +218,19 @@ def run(args: argparse.Namespace) -> dict:
             if "sweep" in selected:
                 efs = [int(v) for v in args.efs.split(",")]
                 report["sweep"] = checks.sweep(conn, target, ids, args.k, efs)
+            if "topk" in selected or "profile" in selected:
+                report["profile"] = checks.distance_profile(conn, target, ids)
+            if "topk" in selected:
+                if relevance is None:
+                    # Sin umbral no hay F1: se muestra el perfil para elegirlo.
+                    report["notice"] = (
+                        "Para el top-K óptimo definí el umbral de relevancia: --threshold "
+                        "(distancia coseno máxima, ej. 0.3) o --relevant-same COLUMNA. Elegilo "
+                        "con el perfil de distancias de arriba."
+                    )
+                else:
+                    ks = [int(v) for v in args.ks.split(",")]
+                    report["topk"] = checks.optimal_k(conn, target, ids, ks, relevance, args.ef)
         except checks.IndexNotUsedError as error:
             # Medir sin el índice daría un recall engañoso (exacto disfrazado).
             report["error"] = str(error)
@@ -164,7 +254,10 @@ def render(report: dict) -> str:
         "reachability": render_reachability,
         "recall": lambda r: render_sweep([r]),
         "sweep": render_sweep,
+        "profile": render_profile,
+        "topk": render_topk,
         "error": lambda message: f"⚠ {message}",
+        "notice": lambda message: f"• {message}",
     }
     titles = {
         "inventory": "Inventario",
@@ -172,7 +265,10 @@ def render(report: dict) -> str:
         "reachability": "Alcanzabilidad",
         "recall": "Recall",
         "sweep": "Barrido de ef_search",
+        "profile": "Perfil de distancias",
+        "topk": "Top-K óptimo (F1)",
         "error": "No se pudo medir el índice",
+        "notice": "Falta el umbral de relevancia",
     }
     sections = [f"== {titles[k]} ==\n{renderers[k](v)}" for k, v in report.items()]
     sections.append(f"== Recomendaciones ==\n{render_advice(report)}")
@@ -188,6 +284,8 @@ def to_json(report: dict) -> str:
     data = {k: plain(v) for k, v in report.items()}
     if "sweep" in report:
         data["sweep_recommended_ef_search"] = checks.recommend(report["sweep"])
+    if "topk" in report and report["topk"].best:
+        data["topk_optimal_k"] = report["topk"].best.k
     return json.dumps(data, indent=2, default=str)
 
 

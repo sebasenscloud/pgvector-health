@@ -89,3 +89,69 @@ def test_cli_parser_and_table():
 
     assert (args.check, args.table, args.efs) == ("sweep", "t", "10,20")
     assert format_table(["a", "b"], [["1", "22"]]).splitlines()[1] == "-  --"
+
+
+def test_f1_is_the_harmonic_mean():
+    assert checks.f1_score(1.0, 1.0) == 1.0
+    assert checks.f1_score(0.0, 0.0) == 0.0
+    assert checks.f1_score(0.5, 1.0) == pytest.approx(2 / 3)
+    assert checks.f1_score(0.1, 0.9) == pytest.approx(0.18)  # castiga el desequilibrio
+
+
+def test_precision_and_recall_at_k():
+    retrieved = ["a", "b", "c", "d"]
+    relevant = {"a", "c", "x"}
+
+    assert checks.precision_recall_at(retrieved, relevant, 1) == (1.0, pytest.approx(1 / 3))
+    assert checks.precision_recall_at(retrieved, relevant, 4) == (0.5, pytest.approx(2 / 3))
+    assert checks.precision_recall_at(retrieved, set(), 2) == (0.0, 0.0)
+
+
+def topk_report(*rows):
+    results = [checks.TopKResult(k, p, r, f1, f1) for k, p, r, f1 in rows]
+    return checks.TopKReport("distancia <= 0.3", 40, 10, 0, 3.0, results)
+
+
+def test_best_k_maximizes_f1_and_prefers_the_smaller_on_ties():
+    report = topk_report((1, 1.0, 0.3, 0.46), (3, 0.8, 0.8, 0.8), (5, 0.6, 1.0, 0.75))
+    assert report.best.k == 3
+
+    tied = topk_report((3, 0.8, 0.8, 0.8), (5, 0.8, 0.8, 0.8))
+    assert tied.best.k == 3
+
+
+def test_relevance_needs_its_parameter():
+    with pytest.raises(ValueError):
+        checks.Relevance("distance")
+    with pytest.raises(ValueError):
+        checks.Relevance("same")
+    assert checks.Relevance("distance", threshold=0.6).describe() == "distancia <= 0.6"
+
+
+def test_valley_between_two_groups():
+    distances = [0.1] * 30 + [0.12] * 40 + [0.3] * 5 + [0.5] * 60 + [0.52] * 50
+    valley = checks.find_valley(checks.histogram(distances))
+
+    assert valley is not None and 0.2 <= valley <= 0.45
+
+
+def test_no_valley_with_a_single_group():
+    assert checks.find_valley(checks.histogram([0.4] * 50 + [0.42] * 60 + [0.44] * 40)) is None
+
+
+def test_topk_advice_flags_the_index_when_exact_does_much_better():
+    report = checks.TopKReport(
+        "distancia <= 0.19", 40, 60, 3, 2.7, [checks.TopKResult(2, 0.35, 0.29, 0.31, 0.87)]
+    )
+    items = advice.from_report({"topk": report})
+
+    assert items[0].level == "alerta" and "K=2" in items[0].title
+    assert "0.87" in items[0].detail
+    assert any("sin relevantes" in item.title for item in items)
+
+
+def test_topk_options_parse():
+    args = build_parser().parse_args(
+        ["topk", "--table", "chunks", "--threshold", "0.6", "--ks", "1,5,10"]
+    )
+    assert (args.threshold, args.ks, args.relevant_same) == (0.6, "1,5,10", None)

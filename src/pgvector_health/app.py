@@ -21,7 +21,12 @@ CHECKS = {
     "planner": "¿El planificador usa el índice?",
     "reachability": "Nodos inalcanzables",
     "sweep": "Barrido de ef_search (recall y latencia)",
+    "topk": "Top-K óptimo (F1: precisión vs recall)",
 }
+K_CHOICES = [1, 2, 3, 4, 5, 10, 15, 20, 30, 50]
+# Sesión 9 del curso: con embeddings de OpenAI y consultas reales, el valle entre
+# relevantes y ruido suele caer entre 0.5 y 0.7 de distancia coseno.
+DEFAULT_THRESHOLD = 0.6
 
 st.set_page_config(page_title="pgvector-health", page_icon="🩺", layout="wide")
 st.title("🩺 pgvector-health")
@@ -49,6 +54,11 @@ por eso no necesita embeddings ni API keys.
 Además revisa si Postgres **usa** el índice en una búsqueda normal, si hay vectores que
 **ninguna búsqueda alcanza**, y qué **ef_search** (cuántos candidatos explora cada búsqueda)
 da el mejor equilibrio entre recall y velocidad.
+
+Por último, el **top-K óptimo**: cuántos resultados conviene pedir en cada búsqueda. Se
+define qué es relevante (distancia coseno bajo un **umbral**) y para cada K se mide
+**precisión** (cuántos de los K son relevantes), **recall** (cuántos relevantes entraron en
+los K) y su equilibrio, el **F1 = 2·P·R / (P+R)**.
 
 Cada campo de abajo tiene su explicación en **ⓘ** y un valor sugerido.
         """
@@ -193,6 +203,91 @@ with right:
         format_func=CHECKS.get,
     )
 
+st.markdown("**Top-K óptimo (F1)**")
+st.caption(
+    "¿Cuántos resultados conviene traer en cada búsqueda? Con K chico se pierden relevantes "
+    "(baja el recall); con K grande entra ruido (baja la precisión). El F1 = 2·P·R/(P+R) "
+    "equilibra las dos, y el K con mayor F1 es el óptimo."
+)
+topk_left, topk_right = st.columns(2)
+with topk_left:
+    relevance_mode = st.radio(
+        "¿Qué cuenta como relevante?",
+        ["distance", "same"],
+        format_func={
+            "distance": "Distancia coseno menor o igual a un umbral",
+            "same": "Comparte una columna con la consulta",
+        }.get,
+        help="Para medir precisión y recall hace falta saber qué resultados son correctos. Sin "
+        "etiquetas a mano, se define por distancia (lo más común) o por un dato en común "
+        "(por ejemplo, el mismo documento).",
+    )
+    if relevance_mode == "distance":
+        threshold = st.number_input(
+            "Umbral de distancia coseno",
+            min_value=0.0,
+            max_value=2.0,
+            step=0.01,
+            format="%.3f",
+            value=float(st.session_state.get("suggested_threshold") or DEFAULT_THRESHOLD),
+            help="Un resultado es relevante si su distancia coseno a la consulta es menor o "
+            "igual a este valor. Distancia coseno = 1 - similitud: 0 = idénticos, 1 = sin "
+            "relación, 2 = opuestos. El K óptimo depende directamente de este valor.",
+        )
+        st.caption(
+            f"Similitud equivalente: ≥ {1 - threshold:.3f}. Sugerencia: el valle de la "
+            "distribución de distancias (botón «Calcular umbral sugerido»); sin datos, "
+            f"{DEFAULT_THRESHOLD} (con embeddings de OpenAI suele caer entre 0.5 y 0.7)."
+        )
+        same_column = None
+    else:
+        same_column = st.text_input(
+            "Columna en común",
+            value="document_id",
+            help="Es relevante todo vector que tenga el mismo valor que la consulta en esta "
+            "columna. Ejemplo: document_id = los otros chunks del mismo documento.",
+        )
+        threshold = None
+        st.caption("Sugerencia: el id del documento o de la entidad a la que pertenece el chunk.")
+with topk_right:
+    ks = st.multiselect(
+        "Valores de K a evaluar",
+        K_CHOICES,
+        default=[1, 3, 5, 10, 15, 20, 30, 50],
+        help="Para cada K se calculan precision@K, recall@K y F1. ef_search se sube al menos "
+        "al K más grande: HNSW no devuelve más resultados que candidatos explora.",
+    )
+    st.caption("Sugerencia: incluí el k que usa hoy tu aplicación, para compararlo con el óptimo.")
+    if st.button("Calcular umbral sugerido (valle)", disabled=not (dsn and table)):
+        try:
+            with st.spinner("Calculando la distribución de distancias..."), connect(dsn) as conn:
+                profile_target = Target(table, column, id_column, metric, where or None)
+                profile_ids = checks.sample_ids(conn, profile_target, int(sample), seed)
+                profile = checks.distance_profile(conn, profile_target, profile_ids)
+            st.session_state.profile = profile
+            st.session_state.suggested_threshold = profile.suggested_threshold
+            st.rerun()
+        except Exception as error:  # noqa: BLE001 — se muestra al usuario
+            st.error(f"No se pudo calcular: {error}")
+    if (shown := st.session_state.get("profile")) is not None:
+        if shown.suggested_threshold is None:
+            st.warning(
+                "No se ve un valle claro entre dos grupos: elegí el umbral a mano (con "
+                "consultas reales de OpenAI suele caer entre 0.5 y 0.7; default "
+                f"{DEFAULT_THRESHOLD})."
+            )
+        else:
+            st.success(f"Umbral sugerido: **{shown.suggested_threshold}** (cargado en el campo)")
+        st.bar_chart(
+            pd.DataFrame(shown.histogram, columns=["distancia", "cantidad"]).set_index("distancia"),
+            height=180,
+        )
+        st.caption(
+            "Distancias de los 50 vecinos más cercanos de cada consulta de la muestra. Ojo: "
+            "acá las consultas son vectores de la tabla (chunk contra chunk), con distancias "
+            "más bajas que las de una consulta real; validá el umbral con consultas reales."
+        )
+
 run = st.button("3 · Analizar", type="primary", disabled=not (dsn and table and selected))
 
 # --- resultados -----------------------------------------------------------------------
@@ -222,6 +317,15 @@ if run:
                 report["reachability"] = checks.reachability(conn, target, ids, int(ef_search))
             if "sweep" in selected and efs:
                 report["sweep"] = checks.sweep(conn, target, ids, int(k), sorted(efs))
+            if "topk" in selected and ks:
+                relevance = (
+                    checks.Relevance("distance", threshold=float(threshold))
+                    if relevance_mode == "distance"
+                    else checks.Relevance("same", column=same_column)
+                )
+                report["topk"] = checks.optimal_k(
+                    conn, target, ids, sorted(ks), relevance, int(ef_search)
+                )
     except checks.IndexNotUsedError as error:
         st.error(f"No se pudo medir el índice: {error}")
     except Exception as error:  # noqa: BLE001 — se muestra al usuario
@@ -292,3 +396,32 @@ if run:
         a.line_chart(frame.set_index("ef_search")[[f"recall@{sweep[0].k}"]])
         b.caption("Latencia del índice: sigue creciendo")
         b.line_chart(frame.set_index("ef_search")[["latencia índice (ms)"]])
+
+    if topk := report.get("topk"):
+        st.subheader("Top-K óptimo (F1)")
+        best = topk.best
+        a, b, c = st.columns(3)
+        a.metric("K óptimo", best.k if best else "-")
+        b.metric("F1 con el índice", f"{best.f1:.2f}" if best else "-")
+        c.metric("F1 con búsqueda exacta", f"{best.exact_f1:.2f}" if best else "-")
+        st.caption(
+            f"Relevancia: {topk.relevance} · {topk.avg_relevant:.1f} relevantes por consulta en "
+            f"promedio · consultas evaluadas {topk.queries - topk.queries_without_relevant}/"
+            f"{topk.queries} · ef_search {topk.ef_search}. El F1 exacto es el techo: si el del "
+            "índice queda muy abajo, el índice pierde resultados (no es un problema de K)."
+        )
+        frame = pd.DataFrame(
+            [
+                {
+                    "K": r.k,
+                    "precision@K": round(r.precision, 3),
+                    "recall@K": round(r.recall, 3),
+                    "F1": round(r.f1, 3),
+                    "F1 exacto": round(r.exact_f1, 3),
+                    "óptimo": "★" if best and r.k == best.k else "",
+                }
+                for r in topk.results
+            ]
+        )
+        st.dataframe(frame, hide_index=True, use_container_width=True)
+        st.line_chart(frame.set_index("K")[["precision@K", "recall@K", "F1", "F1 exacto"]])

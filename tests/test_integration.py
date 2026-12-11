@@ -35,6 +35,8 @@ def conn():
         connection.execute(
             f"CREATE INDEX items_hnsw ON {TABLE} USING hnsw (embedding vector_cosine_ops)"
         )
+        connection.execute(f"ALTER TABLE {TABLE} ADD COLUMN grp int")
+        connection.execute(f"UPDATE {TABLE} SET grp = id % 10")
         connection.execute(f"ANALYZE {TABLE}")
         connection.autocommit = False
         yield connection
@@ -79,3 +81,36 @@ def test_a_mismatched_metric_cannot_use_the_index(conn):
 
 def test_sample_is_reproducible(conn):
     assert checks.sample_ids(conn, TARGET, 10, 0.3) == checks.sample_ids(conn, TARGET, 10, 0.3)
+
+
+def test_distance_profile_grows_with_rank(conn):
+    ids = checks.sample_ids(conn, TARGET, 20)
+    profile = checks.distance_profile(conn, TARGET, ids)
+
+    assert profile.ranks == list(checks.DISTANCE_RANKS)
+    assert profile.median == sorted(profile.median)
+    assert sum(count for _, count in profile.histogram) == 20 * checks.PROFILE_K
+
+
+def test_optimal_k_by_cosine_threshold(conn):
+    ids = checks.sample_ids(conn, TARGET, 30)
+    relevance = checks.Relevance("distance", threshold=0.3)
+    report = checks.optimal_k(conn, TARGET, ids, [1, 5, 10, 50], relevance, ef_search=40)
+
+    assert [r.k for r in report.results] == [1, 5, 10, 50]
+    assert report.ef_search == 50  # se sube al K más grande
+    assert report.best is not None
+    for r in report.results:
+        assert 0 <= r.f1 <= r.exact_f1 + 0.05  # el índice sano queda cerca del techo exacto
+    # Con más K el recall no baja y la precisión no sube.
+    recalls = [r.recall for r in report.results]
+    assert recalls == sorted(recalls)
+
+
+def test_optimal_k_by_shared_column(conn):
+    ids = checks.sample_ids(conn, TARGET, 10)
+    relevance = checks.Relevance("same", column="grp")
+    report = checks.optimal_k(conn, TARGET, ids, [5, 50], relevance)
+
+    assert report.avg_relevant == 49  # 50 filas por grupo, menos la consulta
+    assert report.queries_without_relevant == 0

@@ -8,6 +8,7 @@
 - **¿Hay vectores que ninguna búsqueda encuentra?** Nodos inalcanzables del grafo HNSW.
 - **¿Cuánto recall real tiene tu índice?** Comparado contra la búsqueda exacta.
 - **¿Qué `ef_search` conviene?** Barrido de recall contra latencia, con un valor recomendado.
+- **¿Cuántos resultados conviene pedir (top-K)?** El K que mejor equilibra precisión y recall (F1), con un umbral de distancia coseno sugerido a partir de tus datos.
 
 Todo con **recomendaciones concretas** de qué hacer.
 
@@ -101,7 +102,31 @@ Tiene que ser **la misma que usa tu índice**: un índice de coseno no sirve con
 
 **Valores para el barrido** (`--efs`, default `10,20,40,80,120,200`). La lista de `ef_search` que se prueban uno por uno, midiendo recall y latencia en cada uno. Lo típico: el recall sube rápido y después **se aplana** (ya encontró casi todo), mientras la latencia **sigue subiendo**. La ★ marca el valor más chico pasado ese «codo»: el mejor equilibrio. *Sugerencia:* el rango por defecto; si el recall no se aplana, agregá valores más altos (400, 800, 1000, el máximo de pgvector).
 
-**Chequeos** (en la terminal, el primer argumento). Qué análisis correr: `inventory`, `planner`, `reachability`, `recall`, `sweep` o `all`. Están explicados en la sección 5.
+**Chequeos** (en la terminal, el primer argumento). Qué análisis correr: `inventory`, `planner`, `reachability`, `recall`, `sweep`, `topk` o `all`. Están explicados en la sección 6.
+
+### Cuántos resultados pedir: top-K óptimo (F1)
+
+Toda búsqueda semántica tiene un **K**: cuántos resultados devuelve (el `LIMIT`, el `k` del endpoint). Con K chico se pierden resultados útiles; con K grande entra ruido que confunde al modelo. Este chequeo busca el K que mejor equilibra las dos cosas.
+
+Para medirlo hace falta saber **qué resultados son relevantes**. Sin etiquetas a mano, se define así:
+
+**Umbral de distancia coseno** (`--threshold`; en la interfaz, «Umbral de distancia coseno»). Un resultado es relevante si su distancia coseno a la consulta es **menor o igual** al umbral. La distancia coseno (operador `<=>`) va de **0** (idénticos) a **1** (sin relación) y **2** (opuestos); es `1 - similitud`. El umbral es el filtro que decide qué chunk merece entrar en el contexto del modelo.
+
+*Cómo elegirlo* (el método de la sesión 9 del curso): buscar con K=50 **sin umbral** y mirar la distribución de las distancias. Suelen verse **dos grupos**: los relevantes, con distancias bajas, y el ruido, con distancias altas. El umbral va **en el valle entre los dos**. La herramienta hace exactamente eso: el **perfil de distancias** muestra el histograma de los 50 vecinos más cercanos de cada consulta de la muestra y marca el valle como **umbral sugerido** (en la interfaz, el botón «Calcular umbral sugerido» lo carga en el campo). *Sugerencia:* el valle detectado; si no se ve un valle claro, con embeddings de OpenAI (`text-embedding-3-small`) y consultas reales suele caer entre **0,5 y 0,7** (la interfaz arranca en 0,6).
+
+> **Ojo con la diferencia entre la herramienta y tu aplicación.** Acá las consultas son vectores que ya están en la tabla (chunk contra chunk), y dos chunks se parecen más entre sí que una pregunta a un chunk: las distancias salen **más bajas** que con consultas reales. El umbral sugerido sirve para entender la forma de tus datos y comparar; antes de llevarlo a producción, validalo con consultas reales (el ejercicio de la sesión 9).
+
+**Columna en común** (`--relevant-same`, alternativa al umbral). Es relevante todo vector que comparte el valor de esa columna con la consulta. Ejemplo: `document_id` = «los otros chunks del mismo documento». Útil cuando tus datos ya traen esa agrupación.
+
+**Valores de K** (`--ks`, default `1,3,5,10,15,20,30,50`). Para cada K, sobre los resultados que devuelve **el índice** (lo que vive tu aplicación):
+
+- **precision@K** = relevantes entre los K / K → «de lo que traje, cuánto sirve»;
+- **recall@K** = relevantes entre los K / total de relevantes → «de lo que servía, cuánto traje»;
+- **F1 = 2 × (precision × recall) / (precision + recall)** → la media armónica: es alta solo si las dos son altas.
+
+La ★ marca el K con mayor F1 (ante empate, el más chico). Además, la columna **F1 exacto** repite el cálculo con la búsqueda exacta: es el techo. Si el F1 del índice queda muy por debajo, el índice está perdiendo resultados relevantes (mirá la alcanzabilidad) y no es un problema de K. *Sugerencia:* incluí el K que usa hoy tu aplicación, para compararlo con el óptimo. `ef_search` se sube como mínimo al K más grande, porque HNSW no devuelve más resultados que candidatos explora.
+
+Dos cosas a tener en cuenta: el K óptimo **depende del umbral** (con un umbral más alto hay más relevantes y el K óptimo sube), y las consultas que no tienen ningún relevante quedan fuera del promedio (la herramienta avisa cuántas son).
 
 ### Cómo se aplica lo que recomienda
 
@@ -112,9 +137,29 @@ SET hnsw.ef_search = 80;                          -- para la sesión actual
 ALTER ROLE mi_usuario SET hnsw.ef_search = 80;    -- para todas las sesiones de ese usuario
 ```
 
-Y si la alcanzabilidad sale mal, subir `ef_search` **no alcanza**: el problema está en cómo se construyó el grafo (ver la sección 8).
+Y si la alcanzabilidad sale mal, subir `ef_search` **no alcanza**: el problema está en cómo se construyó el grafo (ver la sección 9).
 
-## 5. Cómo leer los resultados
+## 5. Llevar a tu solución lo que probaste
+
+La herramienta **solo mide**: no cambia nada en tu base. Cuando encontrás un valor mejor, lo aplicás vos en tu proyecto. Cada parámetro vive en un lugar distinto, según sea de la **consulta**, del **índice** o del **servidor**:
+
+| Lo que probaste | Tipo | Dónde suele vivir en un proyecto | Cómo se aplica |
+|---|---|---|---|
+| **`ef_search`** | De la consulta (por sesión) | La configuración de la conexión de tu app, o el rol de la base | `SET hnsw.ef_search = 80;` por sesión; para toda la app, en la conexión (con asyncpg: `connect_args={"server_settings": {"hnsw.ef_search": "80"}}`; con psycopg: `options="-c hnsw.ef_search=80"`) o `ALTER ROLE mi_usuario SET hnsw.ef_search = 80;` |
+| **Métrica** | De la consulta **y** del índice | El código que arma la búsqueda (`<=>`, `cosine_distance`) **y** la migración o el SQL del índice (`vector_cosine_ops`) | En los dos lugares a la vez: si no coinciden, el índice se ignora sin aviso |
+| **`m` y `ef_construction`** | Del índice | La migración o el script que crea el índice: `WITH (m = 16, ef_construction = 128)` | Reconstruir el índice: `CREATE INDEX` nuevo (o `REINDEX`); en producción, `CREATE INDEX CONCURRENTLY` para no bloquear escrituras |
+| **`halfvec`** | Del índice **y** de la consulta | Un índice sobre `(embedding::halfvec(N))` + la consulta ordenando por esa misma expresión | Crear el índice de expresión y cambiar la consulta: un índice de expresión solo lo usan las consultas con **la misma** expresión |
+| **k** (el top-K óptimo) | De la consulta | El endpoint o servicio de búsqueda (el `LIMIT`) | En tu código: el `LIMIT k` o el default del parámetro del endpoint |
+| **Umbral de distancia coseno** | De la consulta | El servicio de búsqueda, como filtro después de ordenar | `WHERE embedding <=> :consulta <= 0.6` o filtrar en tu código los resultados con distancia mayor al umbral; idealmente en la configuración (por ejemplo, una variable de entorno), no fijo en el código |
+| **Índice parcial por grupo** (si un `--where` salió mal) | Del índice | La migración del índice | `CREATE INDEX ... WHERE tipo = 'real'`, y la consulta con **el mismo** `WHERE` |
+| **`random_page_cost`** | Del servidor | `postgresql.conf`, los flags `-c` del `docker-compose.yml` o la consola del proveedor | `ALTER SYSTEM SET random_page_cost = 1.1;` + `SELECT pg_reload_conf();` (no hace falta reiniciar), o el flag `-c random_page_cost=1.1` en Docker |
+| **Memoria** (`shared_buffers`, `maintenance_work_mem`, ...) | Del servidor | Ídem | `shared_buffers` necesita reiniciar Postgres; `maintenance_work_mem` se puede subir solo para la sesión que construye el índice |
+
+**Regla práctica:** probalo primero en una sesión (`SET ...`), medí antes y después con la **misma semilla** de muestra, y recién entonces llevalo al código o a la configuración. Los cambios de índice requieren reconstruirlo; los de `ef_search` y `random_page_cost`, no.
+
+**Ejemplo real:** en el estimador del curso, cada uno de estos parámetros tiene su archivo y su línea (`HNSW_EF_SEARCH` y `RAG_SEARCH_PRECISION` en el `.env`, la métrica en `ChunkStore.search`, `m` y `ef_construction` en los SQL del índice, `random_page_cost` en el `docker-compose.yml`). La tabla completa está en la sección «Dónde se aplica cada parámetro» de su [README](https://github.com/sebasenscloud/estimador-cag/blob/Sesion8_pgvector_retrieval/README.md).
+
+## 6. Cómo leer los resultados
 
 | Sección | Qué mirar | Si sale mal |
 |---|---|---|
@@ -123,6 +168,8 @@ Y si la alcanzabilidad sale mal, subir `ef_search` **no alcanza**: el problema e
 | **Alcanzabilidad** | % de alcanzables (ideal: ~100%) | Vectores que **ninguna búsqueda devuelve**, aunque sean el mejor resultado. Subir `ef_search` no lo arregla: es el grafo |
 | **Barrido de ef_search** | La fila con ★ | Si el recall del ★ es bajo (menos de 0,95), el problema no es `ef_search` |
 | **Inventario** | Tamaños, `scans`, operator class | `scans = 0` en un índice vectorial que ya recibió búsquedas = no se está usando |
+| **Perfil de distancias** | El histograma y el umbral sugerido (el valle) | Si no hay valle, tus datos no separan bien relevantes de ruido: elegí el umbral a mano y validalo con consultas reales |
+| **Top-K óptimo** | El K con ★ y su F1 | Si el F1 exacto es mucho mayor que el del índice, el índice pierde relevantes. Si los dos son bajos, el umbral no separa bien |
 
 Los chequeos:
 
@@ -133,19 +180,26 @@ Los chequeos:
 | `reachability` | ¿Hay vectores que ninguna búsqueda encuentra? | Busca cada vector con **su propio vector**: debería volver él mismo, a distancia 0 |
 | `recall` | ¿Cuántos vecinos verdaderos devuelve el índice? | recall@k contra la búsqueda exacta, con un `ef_search` |
 | `sweep` | ¿Qué `ef_search` conviene? | El chequeo `recall` repetido para cada valor de la lista |
+| `topk` | ¿Cuántos resultados conviene pedir? | Perfil de distancias (umbral sugerido) + precision@K, recall@K y F1 para cada K, con el índice y con la búsqueda exacta |
 
 **Glosario rápido**
 - **recall@k:** de los k resultados exactos, cuántos devuelve el índice. 1,0 es perfecto.
 - **Latencia:** cuánto tarda la búsqueda en la base, en milisegundos (sin contar la red ni tu aplicación).
 - **Operator class:** el «modo» del índice (`vector_cosine_ops`, etc.). Tiene que coincidir con el operador de tus consultas.
 - **TOAST:** donde Postgres guarda los valores grandes (como los vectores), fuera de la tabla principal.
+- **Distancia coseno:** `1 - similitud` entre dos vectores; 0 = idénticos, 1 = sin relación, 2 = opuestos.
+- **precision@K:** de los K resultados, cuántos son relevantes.
+- **F1:** `2 × P × R / (P + R)`, el equilibrio entre precisión y recall.
 - **`random_page_cost`:** cuánto cree Postgres que cuesta una lectura «al azar», como las de un índice. El default (4) es para discos mecánicos; en SSD se usa ~1,1.
 
-## 6. Desde la terminal
+## 7. Desde la terminal
 
 ```bash
 pgvector-health all --dsn postgresql://usuario:clave@host:5432/base --table chunks
 pgvector-health sweep --table chunks --where "tipo = 'real'" --sample 300 --k 5
+pgvector-health topk --table chunks                           # perfil de distancias: umbral sugerido
+pgvector-health topk --table chunks --threshold 0.6 --ks 1,3,5,10,20
+pgvector-health topk --table chunks --relevant-same document_id
 pgvector-health all --table chunks --json > reporte.json      # para guardar o automatizar
 ```
 
@@ -163,18 +217,22 @@ El DSN también se toma de las variables `PGVH_DSN` o `DATABASE_URL`.
 | `--k` | 10 | Vecinos por búsqueda (recall@k) |
 | `--ef` | 40 | `ef_search` para `reachability` y `recall` |
 | `--efs` | `10,20,40,80,120,200` | Valores de `ef_search` para `sweep` |
+| `--ks` | `1,3,5,10,15,20,30,50` | Valores de K para `topk` |
+| `--threshold` | (ninguno) | `topk`: distancia coseno máxima para que un resultado sea relevante. Sin él, `topk` muestra el perfil de distancias y el umbral sugerido |
+| `--relevant-same` | (ninguno) | `topk`: relevante = comparte el valor de esta columna (alternativa a `--threshold`) |
 | `--json` | | Salida en JSON |
 
-## 7. Cuánto tarda y qué carga genera
+## 8. Cuánto tarda y qué carga genera
 
 Cada vector de la muestra corre **una búsqueda exacta** (recorre toda la tabla) más una con el índice por cada `ef_search` del barrido. Con 30.000 vectores de 1536 dimensiones, una búsqueda exacta tarda ~150-200 ms: una muestra de 100 lleva unos 20 segundos. En tablas grandes, empezá con una muestra chica y **no lo corras en el pico de uso de una base de producción**.
 
-## 8. Qué detecta, en detalle
+## 9. Qué detecta, en detalle
 
 - **El planificador ignora el índice.** Los vectores grandes (por ejemplo, 1536 dimensiones ≈ 6 KB) se guardan en TOAST, fuera de la tabla principal. El planificador estima el sequential scan sobre la tabla chica, lo cree barato y, con `random_page_cost = 4`, no usa el índice. En SSD se usa ~1,1.
 - **Operador desalineado.** Un índice `vector_cosine_ops` solo sirve consultas con `<=>`. Con `<->`, Postgres recorre la tabla entera sin ningún error.
 - **Nodos inalcanzables.** HNSW poda conexiones al construir el grafo. Con datos de distribución muy desigual (por ejemplo, un bloque denso de casi duplicados junto a una minoría distinta), algunos nodos quedan sin conexiones que lleguen a ellos y ninguna búsqueda los devuelve. Opciones: quitar casi duplicados, reconstruir el índice con más `m` y `ef_construction` (ayuda poco si la distribución es muy desigual) o un índice parcial por grupo (`CREATE INDEX ... WHERE tipo = 'real'`) para la minoría que importa.
 - **`ef_search` mal calibrado.** El recall se satura y la latencia sigue creciendo: el barrido marca el valor más chico pasado el codo.
+- **K mal elegido.** Un K fijo «por las dudas» (10, 20) trae ruido cuando cada consulta tiene pocos relevantes; uno muy chico los pierde. El F1 marca el equilibrio, y la comparación contra la búsqueda exacta separa «K mal elegido» de «índice que pierde resultados».
 
 ### El caso que la motivó
 
@@ -182,9 +240,10 @@ Sobre una tabla de 30.060 chunks (60 reales y 30.000 sintéticos casi duplicados
 
 - el índice HNSW recién creado no se usaba (`scans = 0`): 238 MB de vectores en TOAST contra 11 MB de tabla; con `random_page_cost = 1.1` pasó a usarse (~141 ms → ~3,6 ms);
 - **39 de los 60 chunks reales eran inalcanzables** (20 aun con `ef_search = 1000`), incluido el mejor resultado de una consulta;
-- el recall@5 de los chunks reales iba de 0,43 a 0,68, mientras que una muestra al azar (casi toda sintética) daba 0,99: el problema solo aparecía midiendo el grupo correcto.
+- el recall@5 de los chunks reales iba de 0,43 a 0,68, mientras que una muestra al azar (casi toda sintética) daba 0,99: el problema solo aparecía midiendo el grupo correcto;
+- con el umbral sugerido por el valle (0,19 entre chunks), el top-K óptimo era K=2-3 con F1 0,31 por el índice contra 0,87-0,90 con la búsqueda exacta: la diferencia era culpa de los nodos inalcanzables, no del K.
 
-## 9. Problemas frecuentes
+## 10. Problemas frecuentes
 
 | Síntoma | Causa y solución |
 |---|---|
@@ -194,7 +253,7 @@ Sobre una tabla de 30.060 chunks (60 reales y 30.000 sintéticos casi duplicados
 | `relation ... does not exist` | Escribí la tabla como `esquema.tabla` si no está en `public` |
 | No aparece ninguna columna vectorial | La extensión pgvector no está instalada en esa base, o tu usuario no ve la tabla |
 
-## 10. Para desarrollar
+## 11. Para desarrollar
 
 ```bash
 git clone https://github.com/sebasenscloud/pgvector-health.git && cd pgvector-health

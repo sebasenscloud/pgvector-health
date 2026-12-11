@@ -88,4 +88,45 @@ def from_report(report: dict) -> list[Advice]:
                     f"(SET hnsw.ef_search = {best}) o por rol/base (ALTER ROLE ... SET).",
                 )
             )
+    topk = report.get("topk")
+    if topk and topk.best:
+        best = topk.best
+        if topk.queries_without_relevant == topk.queries:
+            advice.append(
+                Advice(
+                    "atención",
+                    "Ninguna consulta tiene resultados relevantes",
+                    "El umbral es demasiado estricto: subilo (mirá el perfil de distancias).",
+                )
+            )
+        else:
+            detail = (
+                f"Con relevancia «{topk.relevance}» hay {topk.avg_relevant:.1f} relevantes por "
+                f"consulta en promedio; K={best.k} da precision {best.precision:.2f} y recall "
+                f"{best.recall:.2f}. Es la cantidad de resultados a pedir en tu búsqueda (el "
+                "LIMIT o el k del endpoint). Ojo: el K óptimo depende del umbral; si lo cambiás, "
+                "cambia el K."
+            )
+            level = "ok" if best.f1 >= 0.7 else "atención"
+            gap = best.exact_f1 - best.f1
+            if gap > 0.1:
+                level = "alerta"
+                detail += (
+                    f" Con búsqueda exacta el F1 sería {best.exact_f1:.2f}: el índice pierde "
+                    "resultados relevantes (mirá la alcanzabilidad); no es un problema de K."
+                )
+            elif best.f1 < 0.7:
+                detail += (
+                    " F1 bajo aun con búsqueda exacta: el umbral o el modo de relevancia no "
+                    "separan bien relevantes de ruido."
+                )
+            advice.append(Advice(level, f"Top-K óptimo: K={best.k} (F1 {best.f1:.2f})", detail))
+        if topk.queries_without_relevant and topk.queries_without_relevant < topk.queries:
+            advice.append(
+                Advice(
+                    "atención",
+                    f"{topk.queries_without_relevant} consultas sin relevantes",
+                    "Quedan fuera del F1. Si son muchas, el umbral es estricto para ese grupo.",
+                )
+            )
     return advice
